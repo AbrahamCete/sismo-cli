@@ -39,7 +39,13 @@ type ClientOption func(*Client)
 // WithBaseURL overrides the upstream origin (loopback-only when coming from SISMO_BASE_URL).
 func WithBaseURL(raw string) ClientOption {
 	return func(c *Client) {
-		c.baseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if canonical, err := ValidateLoopbackBaseURL(trimmed); err == nil {
+			c.baseURL = canonical
+			c.loopbackOnly = true
+			return
+		}
+		c.baseURL = trimmed
 	}
 }
 
@@ -70,7 +76,7 @@ func WithNowFunc(fn func() time.Time) ClientOption {
 	}
 }
 
-// WithCacheTTL overrides the in-memory viewer JS snapshot TTL (0 disables caching).
+// WithCacheTTL overrides the in-memory validated viewer snapshot TTL (0 disables caching).
 func WithCacheTTL(d time.Duration) ClientOption {
 	return func(c *Client) {
 		if d >= 0 {
@@ -98,9 +104,10 @@ func equalFoldASCII(a, b string) bool {
 	return true
 }
 
-// ValidateLoopbackBaseURL strictly validates a SISMO_BASE_URL override for local testing only.
-// Rejects non-loopback hosts, Unicode lookalikes, unbracketed IPv6 authorities,
-// userinfo, queries, ForceQuery, fragments, IPv6 zone IDs, and empty ports.
+// ValidateLoopbackBaseURL strictly validates and canonicalizes a SISMO_BASE_URL override
+// for local testing only (H01). Rejects empty/whitespace, non-loopback hosts, Unicode
+// lookalikes, unbracketed IPv6 authorities, userinfo, queries, ForceQuery, fragments,
+// IPv6 zone IDs, and empty ports, and lowercases scheme and host.
 func ValidateLoopbackBaseURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -113,7 +120,8 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	if err != nil {
 		return "", &ValidationError{Message: "SISMO_BASE_URL is not a valid URL"}
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return "", &ValidationError{Message: "SISMO_BASE_URL must use http or https"}
 	}
 	if u.User != nil {
@@ -137,13 +145,24 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	host := u.Hostname()
 	port := u.Port()
 	if port != "" {
-		p, err := strconv.Atoi(port)
+		p, err := ParseStrictBase10Int(port)
 		if err != nil || p < 1 || p > 65535 {
 			return "", &ValidationError{Message: "SISMO_BASE_URL has an invalid port"}
 		}
 	}
 	if !isLoopbackHost(host) {
 		return "", &ValidationError{Message: "SISMO_BASE_URL is restricted to loopback hosts (localhost, 127.0.0.1, ::1)"}
+	}
+	// Canonicalize scheme and host to lowercase so mixed-case LOCALHOST never bypasses
+	// loopback transport policy or proxy checks (H01).
+	u.Scheme = scheme
+	canonHost := strings.ToLower(host)
+	if port != "" {
+		u.Host = net.JoinHostPort(canonHost, port)
+	} else if strings.Contains(canonHost, ":") {
+		u.Host = "[" + canonHost + "]"
+	} else {
+		u.Host = canonHost
 	}
 	return strings.TrimRight(u.String(), "/"), nil
 }
@@ -159,20 +178,22 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-type cachedViewerBundle struct {
-	raw []byte
+type cachedViewerSnapshot struct {
+	fetchedAt time.Time
+	datasets  map[string]parsedDatasetResult
 }
 
 // Client is a hardened read-only HTTP client for IGN Sismología.
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
-	retryDelay time.Duration
-	nowFunc    func() time.Time
-	cacheTTL   time.Duration
+	baseURL      string
+	loopbackOnly bool
+	httpClient   *http.Client
+	retryDelay   time.Duration
+	nowFunc      func() time.Time
+	cacheTTL     time.Duration
 
 	cacheMu           sync.Mutex
-	cachedBundle      *cachedViewerBundle
+	cachedSnapshot    *cachedViewerSnapshot
 	cacheExpiry       time.Time
 	cacheGen          uint64
 	cacheCommittedGen uint64
@@ -193,6 +214,12 @@ func NewClient(opts ...ClientOption) *Client {
 	}
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
+		if c.loopbackOnly {
+			// H01: Disable proxy selection completely on loopback overrides and enforce
+			// loopback-only resolved dial targets across the entire redirect chain.
+			tr.Proxy = nil
+			tr.DialContext = makeLoopbackDialContext()
+		}
 		c.httpClient = &http.Client{
 			Transport:     tr,
 			CheckRedirect: makeRedirectChecker(c.baseURL),
@@ -200,9 +227,60 @@ func NewClient(opts ...ClientOption) *Client {
 	} else {
 		cloned := *c.httpClient
 		cloned.CheckRedirect = makeRedirectChecker(c.baseURL)
+		if c.loopbackOnly {
+			if tr, ok := cloned.Transport.(*http.Transport); ok && tr != nil {
+				trCopy := tr.Clone()
+				trCopy.Proxy = nil
+				trCopy.DialContext = makeLoopbackDialContext()
+				cloned.Transport = trCopy
+			}
+		}
 		c.httpClient = &cloned
 	}
 	return c
+}
+
+func makeLoopbackDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback override blocked invalid dial address"}}
+		}
+		if !isLoopbackHost(host) {
+			return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback override blocked non-loopback dial target"}}
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !ip.IsLoopback() {
+				return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback override blocked non-loopback IP"}}
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, &UpstreamError{Message: "failed to resolve loopback host"}
+		}
+		var firstErr error
+		for _, ipAddr := range ips {
+			if !ipAddr.IP.IsLoopback() {
+				return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback host resolved to non-loopback IP (blocked)"}}
+			}
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			if firstErr == nil {
+				firstErr = derr
+			}
+		}
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, &nonRetryableError{err: &UpstreamError{Message: "no loopback address available"}}
+	}
 }
 
 func canonicalPort(u *url.URL) string {
@@ -249,12 +327,12 @@ func (c *Client) Recent(ctx context.Context, opts RecentOptions) (*EventListResu
 	if err != nil {
 		return nil, err
 	}
-	all, warnings, err := c.fetchViewerDataset(ctx, opts.Dataset)
+	parsed, fetchedAt, err := c.fetchViewerDataset(ctx, opts.Dataset)
 	if err != nil {
 		return nil, err
 	}
-	now := c.nowFunc().UTC()
-	total, filtered := filterEvents(all, now, opts.Days, opts.MinMag, opts.Search, opts.Limit)
+	queryNow := c.nowFunc().UTC()
+	total, filtered := filterEvents(parsed.events, queryNow, opts.Days, opts.MinMag, opts.Search, opts.Limit)
 	if filtered == nil {
 		filtered = []Event{}
 	}
@@ -276,14 +354,14 @@ func (c *Client) Recent(ctx context.Context, opts RecentOptions) (*EventListResu
 	return &EventListResult{
 		Dataset:       opts.Dataset,
 		Coverage:      datasetCoverage(opts.Dataset),
-		RetrievedAt:   now.Format(time.RFC3339),
+		RetrievedAt:   fetchedAt.Format(time.RFC3339),
 		Filters:       applied,
-		TotalDataset:  len(all),
+		TotalDataset:  len(parsed.events),
 		TotalMatching: total,
 		Count:         len(filtered),
 		Events:        filtered,
 		Notes:         notes,
-		Warnings:      warnings,
+		Warnings:      cloneStrings(parsed.warnings),
 		Source:        SourceIGNViewer,
 	}, nil
 }
@@ -294,26 +372,21 @@ func (c *Client) Canarias(ctx context.Context, opts RecentOptions) (*EventListRe
 	return c.Recent(ctx, opts)
 }
 
-// Near returns seismic events within radius_km of a WGS84 point, sorted by distance ascending.
+// Near returns seismic events within radius_km of a WGS84 point, sorted by full-precision distance ascending.
 func (c *Client) Near(ctx context.Context, opts NearOptions) (*EventListResult, error) {
 	opts, err := ValidateNearOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	all, warnings, err := c.fetchViewerDataset(ctx, opts.Dataset)
+	parsed, fetchedAt, err := c.fetchViewerDataset(ctx, opts.Dataset)
 	if err != nil {
 		return nil, err
 	}
 
-	now := c.nowFunc().UTC()
-	var cutoff time.Time
-	if opts.Days > 0 {
-		cutoff = now.Add(-time.Duration(opts.Days) * 24 * time.Hour)
-	}
-
+	queryNow := c.nowFunc().UTC()
 	matched := make([]Event, 0)
-	for _, ev := range all {
-		if opts.Days > 0 && ev.parsedUTC.Before(cutoff) {
+	for _, ev := range parsed.events {
+		if !inRollingDaysWindow(ev.parsedUTC, queryNow, opts.Days) {
 			continue
 		}
 		if opts.MinMag != nil {
@@ -325,15 +398,20 @@ func (c *Client) Near(ctx context.Context, opts NearOptions) (*EventListResult, 
 		if dist > opts.RadiusKm {
 			continue
 		}
-		rounded := round2(dist)
-		ev.DistanceKm = &rounded
+		ev.distanceKmRaw = dist
+		ev.hasDistance = true
 		matched = append(matched, ev)
 	}
 
+	// M06: Sort and slice top-N using full float64 precision BEFORE rounding for serialization.
 	sortEventsByDistanceAsc(matched)
 	total := len(matched)
 	if opts.Limit > 0 && len(matched) > opts.Limit {
 		matched = matched[:opts.Limit]
+	}
+	for i := range matched {
+		rounded := round2(matched[i].distanceKmRaw)
+		matched[i].DistanceKm = &rounded
 	}
 
 	notes := []string{ViewerCacheNote}
@@ -352,16 +430,16 @@ func (c *Client) Near(ctx context.Context, opts NearOptions) (*EventListResult, 
 	return &EventListResult{
 		Dataset:       opts.Dataset,
 		Coverage:      datasetCoverage(opts.Dataset),
-		RetrievedAt:   now.Format(time.RFC3339),
+		RetrievedAt:   fetchedAt.Format(time.RFC3339),
 		Center:        &GeoPoint{Latitude: opts.Lat, Longitude: opts.Lon},
 		RadiusKm:      &radius,
 		Filters:       applied,
-		TotalDataset:  len(all),
+		TotalDataset:  len(parsed.events),
 		TotalMatching: total,
 		Count:         len(matched),
 		Events:        matched,
 		Notes:         notes,
-		Warnings:      warnings,
+		Warnings:      cloneStrings(parsed.warnings),
 		Source:        SourceIGNViewer,
 	}, nil
 }
@@ -372,12 +450,12 @@ func (c *Client) Feed(ctx context.Context, opts FeedOptions) (*EventListResult, 
 	if err != nil {
 		return nil, err
 	}
-	all, warnings, err := c.fetchFeedEvents(ctx)
+	parsed, fetchedAt, err := c.fetchFeedEvents(ctx)
 	if err != nil {
 		return nil, err
 	}
-	now := c.nowFunc().UTC()
-	total, filtered := filterEvents(all, now, 0, opts.MinMag, opts.Search, opts.Limit)
+	queryNow := c.nowFunc().UTC()
+	total, filtered := filterEvents(parsed.events, queryNow, 0, opts.MinMag, opts.Search, opts.Limit)
 	if filtered == nil {
 		filtered = []Event{}
 	}
@@ -393,49 +471,96 @@ func (c *Client) Feed(ctx context.Context, opts FeedOptions) (*EventListResult, 
 	return &EventListResult{
 		Dataset:       DatasetFeed,
 		Coverage:      datasetCoverage(DatasetFeed),
-		RetrievedAt:   now.Format(time.RFC3339),
+		RetrievedAt:   fetchedAt.Format(time.RFC3339),
 		Filters:       applied,
-		TotalDataset:  len(all),
+		TotalDataset:  len(parsed.events),
 		TotalMatching: total,
 		Count:         len(filtered),
 		Events:        filtered,
-		Warnings:      warnings,
+		Warnings:      cloneStrings(parsed.warnings),
 		Source:        SourceIGNFeed,
 	}, nil
 }
 
 // Event looks up a single seismic event by evid across all IGN viewer datasets,
-// merging metadata when an event appears in multiple datasets (e.g. spain + canarias),
-// and falling back to the official 10-day GeoRSS XML feed if absent from viewer datasets.
+// merging correlated metadata atomically when an event appears in multiple datasets,
+// and falling back to the official 10-day GeoRSS XML feed.
+// H02: Returns NotFoundError ONLY after a conclusive miss across all sources; preserves
+// cancellation, deadline, rate-limit, and upstream/malformed errors.
 func (c *Client) Event(ctx context.Context, evid string) (*EventDetailResult, error) {
 	id, err := ValidateEventID(evid)
 	if err != nil {
 		return nil, err
 	}
-	bundle, err := c.fetchViewerBundle(ctx)
-	if err != nil {
-		return nil, err
-	}
+	idKey := strings.ToLower(id)
 
-	now := c.nowFunc().UTC()
-	var matched []Event
-	var datasets []string
+	var (
+		matched         []Event
+		datasets        []string
+		failedSources   []string
+		firstSourceErr  error
+		skippedRelevant bool
+		fetchedAt       time.Time
+	)
 
-	for _, ds := range ValidDatasets {
-		varName, _ := datasetJSVariable(ds)
-		rawJSON, err := ExtractJSGeoJSON(bundle, varName)
-		if err != nil {
-			continue
+	snap, rawBundle, bundleFetchedAt, bundleErr := c.loadViewerForLookup(ctx)
+	if bundleErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		events, _, err := ParseGeoJSONDataset(rawJSON, ds)
-		if err != nil {
-			continue
+		// Never hit another endpoint on a host that already blocked/rate-limited us (403/429).
+		var upErr *UpstreamError
+		if errors.As(bundleErr, &upErr) && upErr.Blocked {
+			return nil, bundleErr
 		}
-		for _, ev := range events {
-			if strings.EqualFold(ev.EventID, id) {
-				matched = append(matched, ev)
-				datasets = append(datasets, ds)
-				break
+		firstSourceErr = bundleErr
+		failedSources = append(failedSources, "viewer")
+	} else {
+		fetchedAt = bundleFetchedAt
+		if snap != nil {
+			for _, ds := range ValidDatasets {
+				parsed := snap.datasets[ds]
+				if _, wasSkipped := parsed.skippedEvIDs[idKey]; wasSkipped {
+					skippedRelevant = true
+				}
+				for _, ev := range parsed.events {
+					if strings.ToLower(ev.EventID) == idKey {
+						matched = append(matched, ev)
+						datasets = append(datasets, ds)
+						break
+					}
+				}
+			}
+		} else {
+			// Partial bundle (some viewer variable failed validation, so snapshot was not cached).
+			for _, ds := range ValidDatasets {
+				varName, _ := datasetJSVariable(ds)
+				rawJSON, exErr := ExtractJSGeoJSON(rawBundle, varName)
+				if exErr != nil {
+					if firstSourceErr == nil {
+						firstSourceErr = exErr
+					}
+					failedSources = append(failedSources, ds)
+					continue
+				}
+				parsed, pErr := parseGeoJSONDatasetDetailed(rawJSON, ds)
+				if pErr != nil {
+					if firstSourceErr == nil {
+						firstSourceErr = pErr
+					}
+					failedSources = append(failedSources, ds)
+					continue
+				}
+				if _, wasSkipped := parsed.skippedEvIDs[idKey]; wasSkipped {
+					skippedRelevant = true
+				}
+				for _, ev := range parsed.events {
+					if strings.ToLower(ev.EventID) == idKey {
+						matched = append(matched, ev)
+						datasets = append(datasets, ds)
+						break
+					}
+				}
 			}
 		}
 	}
@@ -443,6 +568,10 @@ func (c *Client) Event(ctx context.Context, evid string) (*EventDetailResult, er
 	if len(matched) > 0 {
 		best := mergeMatchedEvents(matched)
 		var notes []string
+		if len(failedSources) > 0 {
+			notes = append(notes, fmt.Sprintf("partial_source_lookup: matched event in %s, but source(s) %s could not be read",
+				strings.Join(datasets, ", "), strings.Join(failedSources, ", ")))
+		}
 		for _, ds := range datasets {
 			if ds == DatasetCanarias {
 				notes = append(notes, CanariasVolcanicNote)
@@ -451,7 +580,7 @@ func (c *Client) Event(ctx context.Context, evid string) (*EventDetailResult, er
 		}
 		notes = append(notes, ViewerCacheNote)
 		return &EventDetailResult{
-			RetrievedAt: now.Format(time.RFC3339),
+			RetrievedAt: fetchedAt.Format(time.RFC3339),
 			Datasets:    datasets,
 			Event:       best,
 			Notes:       notes,
@@ -460,44 +589,100 @@ func (c *Client) Event(ctx context.Context, evid string) (*EventDetailResult, er
 	}
 
 	// Fallback to official 10-day GeoRSS XML feed.
-	feedEvents, _, feedErr := c.fetchFeedEvents(ctx)
-	if feedErr == nil {
-		for _, ev := range feedEvents {
-			if strings.EqualFold(ev.EventID, id) {
-				return &EventDetailResult{
-					RetrievedAt: now.Format(time.RFC3339),
-					Datasets:    []string{DatasetFeed},
-					Event:       ev,
-					Source:      SourceIGNFeed,
-				}, nil
-			}
+	feedParsed, feedFetchedAt, feedErr := c.fetchFeedEvents(ctx)
+	if feedErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
+		// H02: Never report not_found when the XML fallback failed (403/429/503/timeout/malformed).
+		return nil, feedErr
+	}
+	if _, wasSkipped := feedParsed.skippedEvIDs[idKey]; wasSkipped {
+		skippedRelevant = true
+	}
+	for _, ev := range feedParsed.events {
+		if strings.ToLower(ev.EventID) == idKey {
+			var notes []string
+			if len(failedSources) > 0 {
+				notes = append(notes, fmt.Sprintf("partial_source_lookup: matched event in GeoRSS feed fallback while source(s) %s could not be read",
+					strings.Join(failedSources, ", ")))
+			}
+			return &EventDetailResult{
+				RetrievedAt: feedFetchedAt.Format(time.RFC3339),
+				Datasets:    []string{DatasetFeed},
+				Event:       ev,
+				Notes:       notes,
+				Source:      SourceIGNFeed,
+			}, nil
+		}
+	}
+
+	// H02: Do not return NotFoundError if any source failed or if a matching record was skipped as malformed.
+	if firstSourceErr != nil {
+		return nil, firstSourceErr
+	}
+	if skippedRelevant {
+		return nil, &UpstreamError{Message: fmt.Sprintf("seismic event %q was present in IGN data but malformed and could not be normalized", id)}
 	}
 
 	return nil, &NotFoundError{Message: fmt.Sprintf("seismic event %q not found in IGN current datasets (spain 30d, canarias 90d, antarctica 1y, world, or 10d feed)", id)}
 }
 
+// mergeMatchedEvents merges correlated fields atomically across datasets (M08).
 func mergeMatchedEvents(events []Event) Event {
 	best := events[0]
+	best.QualityNotes = cloneStrings(events[0].QualityNotes)
+	if best.DepthKm != nil {
+		v := *best.DepthKm
+		best.DepthKm = &v
+	}
+	if best.Magnitude != nil {
+		v := *best.Magnitude
+		best.Magnitude = &v
+	}
+	if best.TypePlot != nil {
+		v := *best.TypePlot
+		best.TypePlot = &v
+	}
+
 	for _, ev := range events[1:] {
-		if best.SignalURL == "" && ev.SignalURL != "" {
-			best.SignalURL = ev.SignalURL
-		}
-		if best.DetailURL == "" && ev.DetailURL != "" {
-			best.DetailURL = ev.DetailURL
-		}
-		if best.Intensity == "" && ev.Intensity != "" {
-			best.Intensity = ev.Intensity
-		}
-		if best.IntensityType == "" && ev.IntensityType != "" {
-			best.IntensityType = ev.IntensityType
-		}
-		if best.DepthKm == nil && ev.DepthKm != nil {
-			best.DepthKm = ev.DepthKm
-		}
-		if best.MagnitudeType == "" && ev.MagnitudeType != "" {
+		// Correlated (Magnitude, MagnitudeType) unit: never attach a magnitude_type to a nil or different magnitude.
+		if best.Magnitude == nil && ev.Magnitude != nil {
+			v := *ev.Magnitude
+			best.Magnitude = &v
+			best.MagnitudeType = ev.MagnitudeType
+			best.QualityNotes = removeQualityNote(best.QualityNotes, "invalid_magnitude_omitted")
+		} else if best.Magnitude != nil && ev.Magnitude != nil && *best.Magnitude == *ev.Magnitude && best.MagnitudeType == "" && ev.MagnitudeType != "" {
 			best.MagnitudeType = ev.MagnitudeType
 		}
+
+		// Correlated (Intensity, IntensityType) unit.
+		if best.Intensity == "" && ev.Intensity != "" {
+			best.Intensity = ev.Intensity
+			best.IntensityType = ev.IntensityType
+		} else if best.Intensity != "" && best.Intensity == ev.Intensity && best.IntensityType == "" && ev.IntensityType != "" {
+			best.IntensityType = ev.IntensityType
+		}
+
+		// Correlated (DepthKm, invalid_depth_omitted) unit.
+		if best.DepthKm == nil && ev.DepthKm != nil {
+			v := *ev.DepthKm
+			best.DepthKm = &v
+			best.QualityNotes = removeQualityNote(best.QualityNotes, "invalid_depth_omitted")
+		}
+
+		// Correlated (SignalURL, invalid_signal_url_omitted) unit.
+		if best.SignalURL == "" && ev.SignalURL != "" {
+			best.SignalURL = ev.SignalURL
+			best.QualityNotes = removeQualityNote(best.QualityNotes, "invalid_signal_url_omitted")
+		}
+
+		// Correlated (DetailURL, invalid_detail_url_omitted) unit.
+		if best.DetailURL == "" && ev.DetailURL != "" {
+			best.DetailURL = ev.DetailURL
+			best.QualityNotes = removeQualityNote(best.QualityNotes, "invalid_detail_url_omitted")
+		}
+
 		if best.Zone == "" && ev.Zone != "" {
 			best.Zone = ev.Zone
 		}
@@ -505,32 +690,69 @@ func mergeMatchedEvents(events []Event) Event {
 	return best
 }
 
-func (c *Client) fetchViewerDataset(ctx context.Context, dataset string) ([]Event, []string, error) {
-	varName, ok := datasetJSVariable(dataset)
-	if !ok {
-		return nil, nil, &ValidationError{Message: fmt.Sprintf("invalid dataset %q", dataset)}
+func removeQualityNote(notes []string, target string) []string {
+	if len(notes) == 0 {
+		return nil
 	}
-	bundle, err := c.fetchViewerBundle(ctx)
-	if err != nil {
-		return nil, nil, err
+	out := make([]string, 0, len(notes))
+	for _, n := range notes {
+		if n != target {
+			out = append(out, n)
+		}
 	}
-	rawJSON, err := ExtractJSGeoJSON(bundle, varName)
-	if err != nil {
-		return nil, nil, err
+	if len(out) == 0 {
+		return nil
 	}
-	return ParseGeoJSONDataset(rawJSON, dataset)
+	return out
 }
 
-func (c *Client) fetchViewerBundle(ctx context.Context) ([]byte, error) {
+func cloneStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+// fetchViewerDataset returns a validated parsed dataset plus the actual HTTP fetch time (M04).
+// Only fully validated snapshots (all 4 viewer variables valid) are committed to the in-process cache.
+func (c *Client) fetchViewerDataset(ctx context.Context, dataset string) (parsedDatasetResult, time.Time, error) {
+	varName, ok := datasetJSVariable(dataset)
+	if !ok {
+		return parsedDatasetResult{}, time.Time{}, &ValidationError{Message: fmt.Sprintf("invalid dataset %q", dataset)}
+	}
+	snap, rawBundle, fetchedAt, err := c.loadViewerForLookup(ctx)
+	if err != nil {
+		return parsedDatasetResult{}, time.Time{}, err
+	}
+	if snap != nil {
+		return snap.datasets[dataset], snap.fetchedAt, nil
+	}
+	// Bundle was not fully valid across all 4 variables (therefore not cached); try the requested dataset directly.
+	rawJSON, err := ExtractJSGeoJSON(rawBundle, varName)
+	if err != nil {
+		return parsedDatasetResult{}, time.Time{}, err
+	}
+	parsed, err := parseGeoJSONDatasetDetailed(rawJSON, dataset)
+	if err != nil {
+		return parsedDatasetResult{}, time.Time{}, err
+	}
+	return parsed, fetchedAt, nil
+}
+
+// loadViewerForLookup returns either a validated cached/fresh snapshot (all 4 datasets valid),
+// or rawBundle when only a subset of datasets parsed cleanly (never cached so transient glitches don't stick, M04).
+func (c *Client) loadViewerForLookup(ctx context.Context) (*cachedViewerSnapshot, []byte, time.Time, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, time.Time{}, err
 	}
 	now := c.nowFunc()
 	c.cacheMu.Lock()
-	if c.cacheTTL > 0 && c.cachedBundle != nil && now.Before(c.cacheExpiry) {
-		raw := c.cachedBundle.raw
+	if c.cacheTTL > 0 && c.cachedSnapshot != nil && now.Before(c.cacheExpiry) {
+		snap := c.cachedSnapshot
 		c.cacheMu.Unlock()
-		return raw, nil
+		return snap, nil, snap.fetchedAt, nil
 	}
 	c.cacheGen++
 	gen := c.cacheGen
@@ -538,28 +760,59 @@ func (c *Client) fetchViewerBundle(ctx context.Context) ([]byte, error) {
 
 	body, err := c.getBytes(ctx, c.baseURL+PathVisualizadoresJS, "application/javascript, text/javascript, */*", "ign_visualizadores_js")
 	if err != nil {
-		return nil, err
+		return nil, nil, time.Time{}, err
+	}
+	fetchedAt := c.nowFunc().UTC()
+
+	// Validate & parse all 4 datasets BEFORE caching (M04).
+	parsedAll := make(map[string]parsedDatasetResult, len(ValidDatasets))
+	allValid := true
+	for _, ds := range ValidDatasets {
+		varName, _ := datasetJSVariable(ds)
+		rawJSON, exErr := ExtractJSGeoJSON(body, varName)
+		if exErr != nil {
+			allValid = false
+			break
+		}
+		parsed, pErr := parseGeoJSONDatasetDetailed(rawJSON, ds)
+		if pErr != nil {
+			allValid = false
+			break
+		}
+		parsedAll[ds] = parsed
 	}
 
-	if c.cacheTTL > 0 {
-		c.cacheMu.Lock()
-		if gen > c.cacheCommittedGen {
-			cp := append([]byte(nil), body...)
-			c.cachedBundle = &cachedViewerBundle{raw: cp}
-			c.cacheExpiry = c.nowFunc().Add(c.cacheTTL)
-			c.cacheCommittedGen = gen
+	if allValid {
+		snap := &cachedViewerSnapshot{
+			fetchedAt: fetchedAt,
+			datasets:  parsedAll,
 		}
-		c.cacheMu.Unlock()
+		if c.cacheTTL > 0 {
+			c.cacheMu.Lock()
+			if gen > c.cacheCommittedGen {
+				c.cachedSnapshot = snap
+				c.cacheExpiry = c.nowFunc().Add(c.cacheTTL)
+				c.cacheCommittedGen = gen
+			}
+			c.cacheMu.Unlock()
+		}
+		return snap, nil, fetchedAt, nil
 	}
-	return body, nil
+
+	return nil, body, fetchedAt, nil
 }
 
-func (c *Client) fetchFeedEvents(ctx context.Context) ([]Event, []string, error) {
+func (c *Client) fetchFeedEvents(ctx context.Context) (parsedDatasetResult, time.Time, error) {
 	body, err := c.getBytes(ctx, c.baseURL+PathGeoRSSXML, "application/xml, application/rss+xml, text/xml", "ign_georss_xml")
 	if err != nil {
-		return nil, nil, err
+		return parsedDatasetResult{}, time.Time{}, err
 	}
-	return ParseGeoRSS(body)
+	fetchedAt := c.nowFunc().UTC()
+	parsed, err := parseGeoRSSDetailed(body)
+	if err != nil {
+		return parsedDatasetResult{}, time.Time{}, err
+	}
+	return parsed, fetchedAt, nil
 }
 
 func (c *Client) getBytes(ctx context.Context, endpoint, accept, routeLabel string) ([]byte, error) {
@@ -642,7 +895,7 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, accept, routeLabel s
 
 	// Classify 403/429 immediately at headers without reading body or retrying.
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		ra := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		ra := normalizeRetryAfterHeader(resp.Header.Get("Retry-After"))
 		return nil, -1, &nonRetryableError{err: &UpstreamError{
 			StatusCode: resp.StatusCode,
 			Blocked:    true,
@@ -652,18 +905,19 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, accept, routeLabel s
 	}
 
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		ra := strings.TrimSpace(resp.Header.Get("Retry-After"))
-		wait, ok := parseBoundedRetryAfter(ra, c.nowFunc())
+		rawRA := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		normRA := normalizeRetryAfterHeader(rawRA)
+		wait, ok := parseBoundedRetryAfter(rawRA, c.nowFunc())
 		if !ok {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{
 				StatusCode: resp.StatusCode,
-				RetryAfter: ra,
+				RetryAfter: normRA,
 				Message:    fmt.Sprintf("IGN service unavailable on %s (HTTP 503)", routeLabel),
 			}}
 		}
 		return nil, wait, &UpstreamError{
 			StatusCode: resp.StatusCode,
-			RetryAfter: ra,
+			RetryAfter: normRA,
 			Message:    fmt.Sprintf("IGN service unavailable on %s (HTTP 503)", routeLabel),
 		}
 	}
@@ -722,10 +976,43 @@ func isMalformedRedirectError(err error) bool {
 	return false
 }
 
+// normalizeRetryAfterHeader returns a short normalized Retry-After value (unsigned seconds
+// or RFC 9110 UTC HTTP-date) and omits arbitrary or oversized untrusted header text (L09).
+func normalizeRetryAfterHeader(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" || len(val) > 64 {
+		return ""
+	}
+	allDigits := true
+	for i := 0; i < len(val); i++ {
+		if val[i] < '0' || val[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		if len(val) > 10 {
+			return ""
+		}
+		secs, err := strconv.ParseUint(val, 10, 64)
+		if err != nil {
+			return ""
+		}
+		return strconv.FormatUint(secs, 10)
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		return t.UTC().Format(http.TimeFormat)
+	}
+	return ""
+}
+
 // parseBoundedRetryAfter parses RFC 9110 Retry-After (unsigned delay-seconds or HTTP-date).
 func parseBoundedRetryAfter(val string, now time.Time) (time.Duration, bool) {
 	if val == "" {
 		return 0, true
+	}
+	if len(val) > 64 {
+		return -1, false
 	}
 	allDigits := true
 	for i := 0; i < len(val); i++ {

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -63,7 +64,31 @@ func sanitizeText(s string) string {
 	return b.String()
 }
 
-func writeJSON(w io.Writer, v any) error {
+// writeContext writes data to w while honoring ctx cancellation (M14), so a CLI
+// command blocked on an unread stdout pipe terminates promptly on SIGTERM/SIGINT.
+func writeContext(ctx context.Context, w io.Writer, data []byte) error {
+	if ctx == nil || ctx.Done() == nil {
+		_, err := w.Write(data)
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := w.Write(data)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// writeJSON encodes v as pretty JSON with terminal display-control escaping (L11).
+func writeJSON(ctx context.Context, w io.Writer, v any) error {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -71,8 +96,7 @@ func writeJSON(w io.Writer, v any) error {
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	_, err := w.Write(buf.Bytes())
-	return err
+	return writeContext(ctx, w, escapeJSONDisplayControls(buf.Bytes()))
 }
 
 func fallbackDash(s string) string {
@@ -107,7 +131,7 @@ func formatDist(d *float64) string {
 	return fmt.Sprintf("%.1f km", *d)
 }
 
-func renderEventListHuman(w io.Writer, res *sismo.EventListResult) error {
+func renderEventListHuman(ctx context.Context, w io.Writer, res *sismo.EventListResult) error {
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "IGN Sismología — dataset: %s (%s)\n", sanitizeText(res.Dataset), sanitizeText(res.Coverage))
 	fmt.Fprintf(&buf, "Showing %d of %d matching event(s) (dataset total: %d) | retrieved %s\n",
@@ -123,8 +147,7 @@ func renderEventListHuman(w io.Writer, res *sismo.EventListResult) error {
 	}
 	if len(res.Events) == 0 {
 		fmt.Fprintln(&buf, "No seismic events match the current filters.")
-		_, err := w.Write(buf.Bytes())
-		return err
+		return writeContext(ctx, w, buf.Bytes())
 	}
 
 	showDist := res.Center != nil
@@ -158,11 +181,10 @@ func renderEventListHuman(w io.Writer, res *sismo.EventListResult) error {
 			)
 		}
 	}
-	_, err := w.Write(buf.Bytes())
-	return err
+	return writeContext(ctx, w, buf.Bytes())
 }
 
-func renderEventDetailHuman(w io.Writer, res *sismo.EventDetailResult) error {
+func renderEventDetailHuman(ctx context.Context, w io.Writer, res *sismo.EventDetailResult) error {
 	var buf bytes.Buffer
 	ev := res.Event
 	fmt.Fprintf(&buf, "Event:       %s\n", sanitizeText(ev.EventID))
@@ -202,8 +224,7 @@ func renderEventDetailHuman(w io.Writer, res *sismo.EventDetailResult) error {
 		fmt.Fprintf(&buf, "Note:        %s\n", sanitizeText(note))
 	}
 	fmt.Fprintf(&buf, "Source:      %s\n", sanitizeText(res.Source))
-	_, err := w.Write(buf.Bytes())
-	return err
+	return writeContext(ctx, w, buf.Bytes())
 }
 
 func truncate(s string, max int) string {

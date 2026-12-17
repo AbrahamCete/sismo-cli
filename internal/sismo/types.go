@@ -32,10 +32,24 @@ const (
 	SourceIGNFeed   = "IGN — Red Sísmica Nacional GeoRSS (www.ign.es, sismologia.xml)"
 
 	// CanariasVolcanicNote honestly discloses the scope of IGN Canary Islands seismic surveillance data.
-	CanariasVolcanicNote = "IGN Canarias data reports seismic surveillance events and seismic waveform links; these endpoints do not publish an official volcanic alert level (semáforo volcánico)."
+	CanariasVolcanicNote = "IGN Canarias data reports seismic surveillance events and seismic waveform links from IGN's Canary viewer dataset (which also includes some offshore/mainland-adjacent events); these endpoints do not publish an official volcanic alert level (semáforo volcánico)."
 
 	// ViewerCacheNote documents IGN CDN caching and viewer-bundle nature.
-	ViewerCacheNote = "Data comes from IGN's public seismic viewer bundle (cached up to ~2 minutes on IGN CDN) and is subject to continuous seismic revision."
+	ViewerCacheNote = "Data comes from IGN's public seismic viewer bundle (cached by IGN CDN and up to 60s in-process; retrieved_at reflects the fetch time) and is subject to continuous seismic revision."
+)
+
+// Exact rational bounds used for pre-conversion decimal validation across CLI, MCP, and parsers.
+var (
+	MinLatRat    = big.NewRat(-90, 1)
+	MaxLatRat    = big.NewRat(90, 1)
+	MinLonRat    = big.NewRat(-180, 1)
+	MaxLonRat    = big.NewRat(180, 1)
+	MinMagRat    = big.NewRat(-2, 1)
+	MaxMagRat    = big.NewRat(10, 1)
+	ZeroRat      = big.NewRat(0, 1)
+	MaxRadiusRat = big.NewRat(20000, 1)
+	MinDepthRat  = big.NewRat(-10, 1)
+	MaxDepthRat  = big.NewRat(1000, 1)
 )
 
 // ValidDatasets lists the supported viewer datasets for recent/near queries.
@@ -68,7 +82,9 @@ type Event struct {
 	DistanceKm    *float64 `json:"distance_km,omitempty"`
 	QualityNotes  []string `json:"quality_notes,omitempty"`
 
-	parsedUTC time.Time
+	parsedUTC     time.Time
+	distanceKmRaw float64
+	hasDistance   bool
 }
 
 // EventListResult is the normalized JSON response for recent, canarias, near, and feed queries.
@@ -144,7 +160,7 @@ type ValidationError struct {
 
 func (e *ValidationError) Error() string { return e.Message }
 
-// NotFoundError signals that a requested earthquake event ID was not found (CLI exit 3).
+// NotFoundError signals that a requested earthquake event ID was conclusively absent (CLI exit 3).
 type NotFoundError struct {
 	Message string
 }
@@ -167,6 +183,38 @@ func (e *UpstreamError) Error() string {
 		return fmt.Sprintf("upstream rate-limited or blocked request (HTTP %d)", e.StatusCode)
 	}
 	return fmt.Sprintf("upstream error (HTTP %d)", e.StatusCode)
+}
+
+// ParseStrictBase10Int parses an unsigned or signed strict base-10 integer (rejecting
+// octal leading zeros like "010", hex "0x10", underscores "1_0", and leading "+").
+func ParseStrictBase10Int(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) == 0 || len(s) > 20 {
+		return 0, fmt.Errorf("invalid base-10 integer")
+	}
+	i := 0
+	if s[0] == '-' {
+		i = 1
+		if i >= len(s) {
+			return 0, fmt.Errorf("invalid base-10 integer")
+		}
+	}
+	if s[i] == '0' && len(s) > i+1 {
+		return 0, fmt.Errorf("leading zeros are not allowed in integer %q", raw)
+	}
+	for j := i; j < len(s); j++ {
+		if s[j] < '0' || s[j] > '9' {
+			return 0, fmt.Errorf("invalid base-10 integer %q", raw)
+		}
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("integer out of range")
+	}
+	if v < math.MinInt || v > math.MaxInt {
+		return 0, fmt.Errorf("integer out of range")
+	}
+	return int(v), nil
 }
 
 // ParseExactJSONInt64 validates strict RFC 8259 JSON number grammar and parses an exact
@@ -206,7 +254,59 @@ func ParseExactJSONInt64(trimmed []byte) (int64, error) {
 	return num.Int64(), nil
 }
 
-// ParseExactJSONFloat64 validates strict RFC 8259 JSON number grammar and parses a finite float64.
+// ParseBoundedDecimal validates strict RFC 8259 decimal syntax (rejecting hex, underscores,
+// leading "+", leading zeros, NaN/Inf, excessive exponents, and nonzero underflow to zero),
+// enforces exact rational bounds BEFORE float64 conversion, and returns the finite float64.
+func ParseBoundedDecimal(raw string, minRat, maxRat *big.Rat, minExclusive bool) (float64, error) {
+	trimmed := []byte(strings.TrimSpace(raw))
+	if len(trimmed) == 0 || len(trimmed) > 64 {
+		return 0, fmt.Errorf("invalid decimal number")
+	}
+	if !isStrictJSONNumber(trimmed) {
+		return 0, fmt.Errorf("expected valid decimal number")
+	}
+	s := string(trimmed)
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		exp, err := strconv.Atoi(s[idx+1:])
+		if err != nil || exp > 300 || exp < -300 {
+			return 0, fmt.Errorf("decimal exponent out of supported range")
+		}
+	}
+	rat, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return 0, fmt.Errorf("invalid decimal number")
+	}
+	if minRat != nil {
+		cmp := rat.Cmp(minRat)
+		if minExclusive && cmp <= 0 {
+			return 0, fmt.Errorf("value must be greater than %s", minRat.RatString())
+		}
+		if !minExclusive && cmp < 0 {
+			return 0, fmt.Errorf("value must be at least %s", minRat.RatString())
+		}
+	}
+	if maxRat != nil {
+		if rat.Cmp(maxRat) > 0 {
+			return 0, fmt.Errorf("value must be at most %s", maxRat.RatString())
+		}
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, fmt.Errorf("number out of finite float64 range")
+	}
+	// Reject mathematically nonzero values that underflowed to IEEE 754 zero (e.g. 1e-500).
+	if rat.Sign() != 0 && f == 0 {
+		return 0, fmt.Errorf("nonzero number underflowed to zero")
+	}
+	// Normalize -0 to 0.
+	if f == 0 {
+		f = 0
+	}
+	return f, nil
+}
+
+// ParseExactJSONFloat64 validates strict RFC 8259 JSON number grammar and parses a finite float64,
+// rejecting nonzero underflow to zero.
 func ParseExactJSONFloat64(trimmed []byte) (float64, error) {
 	if len(trimmed) == 0 || len(trimmed) > 64 {
 		return 0, fmt.Errorf("invalid number token")
@@ -214,11 +314,7 @@ func ParseExactJSONFloat64(trimmed []byte) (float64, error) {
 	if !isStrictJSONNumber(trimmed) {
 		return 0, fmt.Errorf("expected valid JSON number")
 	}
-	f, err := strconv.ParseFloat(string(trimmed), 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, fmt.Errorf("number out of finite float64 range")
-	}
-	return f, nil
+	return ParseBoundedDecimal(string(trimmed), nil, nil, false)
 }
 
 // isStrictJSONNumber checks RFC 8259 §6 number grammar.

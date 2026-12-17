@@ -221,6 +221,31 @@ func TestMCPPreIOValidationAndDuplicateKeyRejection(t *testing.T) {
 			req:      `{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"sismo_event","arguments":{"evid":"   "}}}`,
 			wantCode: -32602,
 		},
+		{
+			name:     "M11 near decimal boundary 90.000000000000001 fails pre-IO",
+			req:      `{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"sismo_near","arguments":{"lat":90.000000000000001,"lon":-3.5}}}`,
+			wantCode: -32602,
+		},
+		{
+			name:     "M11 min_mag underflow 1e-500 fails pre-IO",
+			req:      `{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"sismo_recent","arguments":{"min_mag":1e-500}}}`,
+			wantCode: -32602,
+		},
+		{
+			name:     "L10 fractional progressToken 1.25 fails pre-IO",
+			req:      `{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"_meta":{"progressToken":1.25},"name":"sismo_feed"}}`,
+			wantCode: -32602,
+		},
+		{
+			name:     "L06 event C1 control fails pre-IO",
+			req:      `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"sismo_event","arguments":{"evid":"a\u009bb"}}}`,
+			wantCode: -32602,
+		},
+		{
+			name:     "M12 unpaired surrogate request ID rejected",
+			req:      `{"jsonrpc":"2.0","id":"\ud800","method":"ping"}`,
+			wantCode: -32600,
+		},
 	}
 
 	for _, tt := range tests {
@@ -245,25 +270,19 @@ func TestMCPPreIOValidationAndDuplicateKeyRejection(t *testing.T) {
 }
 
 func TestMCPTimeoutVsCancellationAndDuplicateInflightID(t *testing.T) {
-	started := make(chan struct{}, 2)
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case started <- struct{}{}:
-		default:
-		}
-		select {
-		case <-release:
-			_, _ = w.Write([]byte(mcpFixtureXML))
-		case <-r.Context().Done():
-		}
-	}))
-	defer srv.Close()
-	defer close(release)
-
-	client := sismo.NewClient(sismo.WithBaseURL(srv.URL), sismo.WithRetryDelay(0))
-
 	t.Run("deadline timeout returns structured timeout error instead of silent drop", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+				_, _ = w.Write([]byte(mcpFixtureXML))
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+		defer close(release)
+
+		client := sismo.NewClient(sismo.WithBaseURL(srv.URL), sismo.WithRetryDelay(0))
 		in := strings.NewReader(initLine + "\n" + `{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"sismo_feed"}}` + "\n")
 		var out bytes.Buffer
 		err := serveStdio(context.Background(), client, "dev", in, &out, serveOptions{
@@ -296,7 +315,29 @@ func TestMCPTimeoutVsCancellationAndDuplicateInflightID(t *testing.T) {
 		}
 	})
 
-	t.Run("client cancellation suppresses response and inflight duplicate ID is rejected", func(t *testing.T) {
+	t.Run("L17+M12 client cancellation via 7.7e1 cancels active HTTP and suppresses response; duplicate 77.0 rejected", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		canceled := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				_, _ = w.Write([]byte(mcpFixtureXML))
+			case <-r.Context().Done():
+				select {
+				case canceled <- struct{}{}:
+				default:
+				}
+			}
+		}))
+		defer srv.Close()
+		defer close(release)
+
+		client := sismo.NewClient(sismo.WithBaseURL(srv.URL), sismo.WithRetryDelay(0))
 		pr, pw := io.Pipe()
 		var out bytes.Buffer
 		done := make(chan error, 1)
@@ -310,25 +351,134 @@ func TestMCPTimeoutVsCancellationAndDuplicateInflightID(t *testing.T) {
 
 		_, _ = io.WriteString(pw, initLine+"\n")
 		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"sismo_feed"}}`+"\n")
-		<-started
-		// Duplicate active ID 77 sent while 77 is still in flight
-		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":77,"method":"ping"}`+"\n")
-		// Cancel active 77
-		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":77,"reason":"user canceled"}}`+"\n")
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for HTTP handler start")
+		}
+		// Duplicate active ID 77.0 sent while 77 is still in flight
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":77.0,"method":"ping"}`+"\n")
+		// Integral scientific notation 7.7e1 cancels active 77!
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7.7e1,"reason":"user canceled"}}`+"\n")
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("M12 regression: 7.7e1 cancellation did not cancel active HTTP request for ID 77")
+		}
+		// Verify exact integral request IDs 401.0 and 402e0 are accepted and preserve raw ID
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":401.0,"method":"ping"}`+"\n")
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":402e0,"method":"ping"}`+"\n")
 		_ = pw.Close()
 
 		if err := <-done; err != nil {
 			t.Fatalf("serveStdio error: %v", err)
 		}
 		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-		// Should contain init(1) + duplicate inflight error(77), and NOT a tool result for canceled 77!
-		if len(lines) != 2 {
-			t.Fatalf("expected 2 lines (init + dup inflight error), got %d:\n%s", len(lines), out.String())
+		if len(lines) != 4 {
+			t.Fatalf("expected 4 lines (init, dup 77.0, ping 401.0, ping 402e0), got %d:\n%s", len(lines), out.String())
 		}
 		if !strings.Contains(lines[1], "duplicate in-flight request id") {
 			t.Fatalf("expected duplicate in-flight error, got %s", lines[1])
 		}
+		if !strings.Contains(lines[2], `"id":401.0`) || !strings.Contains(lines[3], `"id":402e0`) {
+			t.Fatalf("expected raw integral IDs preserved: %s | %s", lines[2], lines[3])
+		}
 	})
+
+	t.Run("M12 unpaired surrogate cancel cannot cancel U+FFFD request", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				_, _ = w.Write([]byte(mcpFixtureXML))
+			case <-r.Context().Done():
+			}
+		}))
+		defer srv.Close()
+
+		client := sismo.NewClient(sismo.WithBaseURL(srv.URL), sismo.WithRetryDelay(0))
+		pr, pw := io.Pipe()
+		var out bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- serveStdio(context.Background(), client, "dev", pr, &out, serveOptions{
+				toolTimeout:          2 * time.Second,
+				eofDrainTimeout:      time.Second,
+				writeShutdownTimeout: 100 * time.Millisecond,
+			})
+		}()
+
+		_, _ = io.WriteString(pw, initLine+"\n")
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":"\ufffd","method":"tools/call","params":{"name":"sismo_feed"}}`+"\n")
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for HTTP handler start")
+		}
+		// Unpaired surrogate \ud800 MUST NOT cancel real \ufffd!
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"\ud800"}}`+"\n")
+		time.Sleep(30 * time.Millisecond)
+		close(release)
+		_ = pw.Close()
+
+		if err := <-done; err != nil {
+			t.Fatalf("serveStdio error: %v", err)
+		}
+		if !strings.Contains(out.String(), "es2026yqqyj") {
+			t.Fatalf("M12 regression: unpaired surrogate canceled real U+FFFD request! out=%s", out.String())
+		}
+	})
+}
+
+func TestMCPCleanEOFDrainBoundedOnStalledStdout(t *testing.T) {
+	srv := newMCPFixtureServer(t, nil)
+	defer srv.Close()
+	client := sismo.NewClient(sismo.WithBaseURL(srv.URL), sismo.WithRetryDelay(0))
+
+	var sb strings.Builder
+	sb.WriteString(initLine + "\n")
+	for i := 2; i <= 13; i++ {
+		sb.WriteString(`{"jsonrpc":"2.0","id":` + string(rune('a'+i)) + `,"method":"tools/list"}` + "\n")
+	}
+	// Use valid numeric IDs for 12 tools/list calls.
+	sb.Reset()
+	sb.WriteString(initLine + "\n")
+	for i := 2; i <= 13; i++ {
+		sb.WriteString(`{"jsonrpc":"2.0","id":`)
+		sb.WriteString(jsonNumber(i))
+		sb.WriteString(`,"method":"tools/list"}` + "\n")
+	}
+
+	bw := &blockingWriter{block: make(chan struct{})}
+	defer close(bw.block)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serveStdio(context.Background(), client, "dev", strings.NewReader(sb.String()), bw, serveOptions{
+			toolTimeout:          time.Second,
+			eofDrainTimeout:      120 * time.Millisecond,
+			writeShutdownTimeout: 50 * time.Millisecond,
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("M15 regression: expected non-nil undelivered-output error on stalled stdout EOF drain")
+		}
+	case <-time.After(800 * time.Millisecond):
+		t.Fatal("M15 regression: clean EOF hung indefinitely on stalled stdout")
+	}
+}
+
+func jsonNumber(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }
 
 type blockingWriter struct {

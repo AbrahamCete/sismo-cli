@@ -47,11 +47,14 @@ func resolveVersion() string {
 }
 
 func main() {
+	ignoreSigpipe()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	var opts []sismo.ClientOption
-	if envURL := strings.TrimSpace(os.Getenv("SISMO_BASE_URL")); envURL != "" {
+	// H01: Use LookupEnv so an explicitly set blank/whitespace SISMO_BASE_URL fails closed (exit 2).
+	if envURL, envSet := os.LookupEnv("SISMO_BASE_URL"); envSet {
 		validated, err := sismo.ValidateLoopbackBaseURL(envURL)
 		if err != nil {
 			os.Exit(cli.WriteError(os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))

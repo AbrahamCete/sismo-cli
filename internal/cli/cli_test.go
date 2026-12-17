@@ -243,11 +243,57 @@ func TestCLIValidationAndHardening(t *testing.T) {
 
 		// Human error formatting and JSON control-character escaping on stderr
 		appErr, _, errOut := newTestApp(t, srv)
-		if code := appErr.Run(context.Background(), []string{"event", "bad\u202eid"}); code != ExitNotFound {
-			t.Fatalf("expected ExitNotFound(3), got %d", code)
+		if code := appErr.Run(context.Background(), []string{"event", "bad\u202eid"}); code != ExitUsage {
+			t.Fatalf("expected ExitUsage(2) for BiDi control in event id, got %d", code)
 		}
 		if strings.Contains(errOut.String(), "\u202e") || !strings.Contains(errOut.String(), `\u202e`) {
 			t.Fatalf("expected escaped BiDi rune in JSON stderr, got %q", errOut.String())
+		}
+	})
+
+	t.Run("audit regressions M11 L07 L08 L11", func(t *testing.T) {
+		// L08: all 8 advertised help topics succeed
+		for _, topic := range []string{"recent", "near", "canarias", "feed", "event", "mcp", "version", "help"} {
+			app, out, errOut := newTestApp(t, srv)
+			if code := app.Run(context.Background(), []string{"help", topic}); code != ExitOK || out.Len() == 0 {
+				t.Fatalf("help %s failed: exit=%d stderr=%s", topic, code, errOut.String())
+			}
+		}
+
+		// L07: empty string flag overridden by later flag still fails with exit 2
+		for _, args := range [][]string{
+			{"recent", "--search=", "--search=Cájar"},
+			{"recent", "--dataset", "", "--dataset", "spain"},
+		} {
+			app, _, _ := newTestApp(t, srv)
+			if code := app.Run(context.Background(), args); code != ExitUsage {
+				t.Fatalf("L07 args %v: expected ExitUsage(2), got %d", args, code)
+			}
+		}
+
+		// M11: exact decimal out-of-range, underflow, and octal/hex integers rejected
+		for _, args := range [][]string{
+			{"near", "--lat", "90.000000000000001", "--lon", "-3.5"},
+			{"near", "--lat", "37.1", "--lon", "-180.000000000000001"},
+			{"near", "--lat", "37.1", "--lon", "-3.5", "--radius-km", "20000.0000000000001"},
+			{"recent", "--min-mag", "1e-500"},
+			{"recent", "--limit", "010"},
+			{"recent", "--limit", "0x10"},
+			{"recent", "--days", "07"},
+		} {
+			app, _, _ := newTestApp(t, srv)
+			if code := app.Run(context.Background(), args); code != ExitUsage {
+				t.Fatalf("M11 args %v: expected ExitUsage(2), got %d", args, code)
+			}
+		}
+
+		// L11: JSON stdout escapes BiDi/C1 controls while preserving decoded value
+		app, out, errOut := newTestApp(t, srv)
+		if code := app.Run(context.Background(), []string{"recent", "--limit", "5"}); code != ExitOK {
+			t.Fatalf("recent JSON failed: exit=%d stderr=%s", code, errOut.String())
+		}
+		if strings.Contains(out.String(), "\u202e") || !strings.Contains(out.String(), `\u202e`) {
+			t.Fatalf("L11 regression: raw BiDi control leaked to JSON stdout: %q", out.String())
 		}
 	})
 }

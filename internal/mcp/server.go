@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"strconv"
 	"strings"
 	"sync"
@@ -157,6 +158,10 @@ func serveStdio(ctx context.Context, client *sismo.Client, version string, stdin
 		}
 	}()
 
+	stdinEOF := make(chan struct{})
+	events := make(chan readEvent, 1)
+	go readFrames(sessionCtx, stdin, events, stdinEOF)
+
 	send := func(resp rpcResponse) error {
 		if err := getWriteErr(); err != nil {
 			return err
@@ -178,11 +183,29 @@ func serveStdio(ctx context.Context, client *sismo.Client, version string, stdin
 			return io.ErrClosedPipe
 		case <-sessionCtx.Done():
 			return getWriteErr()
+		case <-stdinEOF:
+			// M15: Stdin closed while stdout queue is full; bound the enqueue wait so EOF
+			// shutdown cannot hang indefinitely on a stalled stdout consumer.
+			timer := time.NewTimer(opts.eofDrainTimeout)
+			defer timer.Stop()
+			select {
+			case outCh <- payload:
+				return nil
+			case <-writerDone:
+				if err := getWriteErr(); err != nil {
+					return err
+				}
+				return io.ErrClosedPipe
+			case <-sessionCtx.Done():
+				return getWriteErr()
+			case <-timer.C:
+				err := errors.New("stdout writer timed out during EOF drain: undelivered output")
+				setWriteErr(err)
+				sessionCancel()
+				return err
+			}
 		}
 	}
-
-	events := make(chan readEvent, 1)
-	go readFrames(sessionCtx, stdin, events)
 
 	var inflightMu sync.Mutex
 	inflight := map[string]inflightEntry{}
@@ -191,18 +214,24 @@ func serveStdio(ctx context.Context, client *sismo.Client, version string, stdin
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(drain time.Duration) {
+	waitWorkers := func(deadline time.Time, immediateCancel bool) {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
 			close(done)
 		}()
-		if drain <= 0 {
+		if immediateCancel {
 			sessionCancel()
 			<-done
 			return
 		}
-		timer := time.NewTimer(drain)
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			sessionCancel()
+			<-done
+			return
+		}
+		timer := time.NewTimer(rem)
 		defer timer.Stop()
 		select {
 		case <-done:
@@ -215,23 +244,69 @@ func serveStdio(ctx context.Context, client *sismo.Client, version string, stdin
 		}
 	}
 
+	// M15: Bound BOTH worker drain and final writerDone drain under one unified budget
+	// so clean EOF on a stalled stdout never waits indefinitely and surfaces undelivered output.
 	shutdown := func(drain time.Duration) error {
-		waitWorkers(drain)
+		var deadline time.Time
+		if drain > 0 {
+			deadline = time.Now().Add(drain)
+			waitWorkers(deadline, false)
+		} else {
+			deadline = time.Now().Add(opts.writeShutdownTimeout)
+			waitWorkers(deadline, true)
+		}
+
 		close(outCh)
+
+		waitBudget := opts.writeShutdownTimeout
 		if drain > 0 && sessionCtx.Err() == nil {
+			rem := time.Until(deadline)
+			if rem < 0 {
+				rem = 0
+			}
+			waitBudget = rem
+		}
+
+		if waitBudget == 0 {
 			select {
 			case <-writerDone:
 				return getWriteErr()
-			case <-ctx.Done():
+			default:
+				if err := getWriteErr(); err != nil {
+					return err
+				}
+				if drain > 0 {
+					return errors.New("stdout writer timed out during EOF drain: undelivered output")
+				}
+				return nil
 			}
 		}
-		timer := time.NewTimer(opts.writeShutdownTimeout)
+
+		timer := time.NewTimer(waitBudget)
 		defer timer.Stop()
 		select {
 		case <-writerDone:
+			return getWriteErr()
+		case <-ctx.Done():
+			// Parent context canceled while draining; give writeShutdownTimeout grace then exit.
+			if drain > 0 {
+				grace := time.NewTimer(opts.writeShutdownTimeout)
+				defer grace.Stop()
+				select {
+				case <-writerDone:
+				case <-grace.C:
+				}
+			}
+			return getWriteErr()
 		case <-timer.C:
+			if err := getWriteErr(); err != nil {
+				return err
+			}
+			if drain > 0 {
+				return errors.New("stdout writer timed out during EOF drain: undelivered output")
+			}
+			return nil
 		}
-		return getWriteErr()
 	}
 
 	for {
@@ -331,7 +406,7 @@ func serveStdio(ctx context.Context, client *sismo.Client, version string, stdin
 		}
 
 		var jrpc string
-		if rawJrpc, ok := raw["jsonrpc"]; !ok || json.Unmarshal(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
+		if rawJrpc, ok := raw["jsonrpc"]; !ok || decodeStrictStringToken(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
 			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
@@ -341,7 +416,7 @@ func serveStdio(ctx context.Context, client *sismo.Client, version string, stdin
 			continue
 		}
 		var method string
-		if rawMethod, ok := raw["method"]; !ok || json.Unmarshal(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
+		if rawMethod, ok := raw["method"]; !ok || decodeStrictStringToken(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
 			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
@@ -370,7 +445,7 @@ func serveStdio(ctx context.Context, client *sismo.Client, version string, stdin
 
 		idKey, validID := canonicalRequestID(idRaw)
 		if !validID {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a string or integer"}}); err != nil {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a valid string or integer"}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -584,8 +659,9 @@ func serveStdio(ctx context.Context, client *sismo.Client, version string, stdin
 	}
 }
 
-func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent) {
+func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent, eofSignal chan<- struct{}) {
 	defer close(out)
+	defer close(eofSignal)
 	br := bufio.NewReaderSize(r, 64*1024)
 	var buf bytes.Buffer
 
@@ -665,6 +741,88 @@ func isJSONWhitespace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
+// hasUnpairedSurrogateEscape detects ill-formed UTF-16 surrogate escapes (\ud800..\udfff)
+// in a raw JSON string token BEFORE json.Unmarshal silently replaces them with U+FFFD (M12).
+func hasUnpairedSurrogateEscape(raw []byte) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	inner := raw[1 : len(raw)-1]
+	for i := 0; i < len(inner); i++ {
+		if inner[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(inner) {
+			return false
+		}
+		if inner[i+1] != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(inner) {
+			return false
+		}
+		val, ok := parseHex4(inner[i+2 : i+6])
+		if !ok {
+			return false
+		}
+		if val >= 0xDC00 && val <= 0xDFFF {
+			// Isolated low surrogate.
+			return true
+		}
+		if val >= 0xD800 && val <= 0xDBFF {
+			// High surrogate MUST be immediately followed by \u + low surrogate.
+			if i+12 > len(inner) || inner[i+6] != '\\' || inner[i+7] != 'u' {
+				return true
+			}
+			low, okLow := parseHex4(inner[i+8 : i+12])
+			if !okLow || low < 0xDC00 || low > 0xDFFF {
+				return true
+			}
+			i += 11
+			continue
+		}
+		i += 5
+	}
+	return false
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var out uint16
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		var d uint16
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		out = (out << 4) | d
+	}
+	return out, true
+}
+
+func decodeStrictStringToken(raw json.RawMessage, dst *string) error {
+	trimmed := trimJSONWhitespace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return errors.New("expected JSON string")
+	}
+	if hasUnpairedSurrogateEscape(trimmed) {
+		return errors.New("string contains unpaired UTF-16 surrogate escape")
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
+// canonicalRequestID canonicalizes string and exact-integral numeric JSON-RPC request IDs (M12).
+// Rejects unpaired surrogate escapes in strings and accepts exact integer forms such as 77.0 or 7.7e1.
 func canonicalRequestID(raw json.RawMessage) (string, bool) {
 	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -672,16 +830,13 @@ func canonicalRequestID(raw json.RawMessage) (string, bool) {
 	}
 	if trimmed[0] == '"' {
 		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
+		if err := decodeStrictStringToken(trimmed, &s); err != nil {
 			return "", false
 		}
 		return "s:" + s, true
 	}
 	if (trimmed[0] >= '0' && trimmed[0] <= '9') || trimmed[0] == '-' {
-		if bytes.ContainsAny(trimmed, ".eE") {
-			return "", false
-		}
-		n, err := strconv.ParseInt(string(trimmed), 10, 64)
+		n, err := sismo.ParseExactJSONInt64(trimmed)
 		if err != nil {
 			return "", false
 		}
@@ -707,12 +862,8 @@ func parseCancelledNotificationParams(raw json.RawMessage) (string, bool) {
 			reqIDRaw = v
 			hasReqID = true
 		case "reason":
-			tv := trimJSONWhitespace(v)
-			if len(tv) == 0 || tv[0] != '"' {
-				return "", false
-			}
 			var s string
-			if err := json.Unmarshal(tv, &s); err != nil {
+			if err := decodeStrictStringToken(v, &s); err != nil {
 				return "", false
 			}
 		case "_meta":
@@ -824,12 +975,14 @@ func validateMetaObject(raw json.RawMessage) error {
 			return err
 		}
 		if k == "progressToken" && !isValidProgressToken(v) {
-			return errors.New("_meta.progressToken must be a string or number")
+			return errors.New("_meta.progressToken must be a valid string or integer")
 		}
 	}
 	return nil
 }
 
+// isValidProgressToken enforces MCP ProgressToken schema: string (no unpaired surrogates)
+// or exact mathematical integer (rejecting fractional numbers such as 1.25) (L10).
 func isValidProgressToken(raw json.RawMessage) bool {
 	tv := trimJSONWhitespace(raw)
 	if len(tv) == 0 {
@@ -837,10 +990,11 @@ func isValidProgressToken(raw json.RawMessage) bool {
 	}
 	if tv[0] == '"' {
 		var s string
-		return json.Unmarshal(tv, &s) == nil
+		return decodeStrictStringToken(tv, &s) == nil
 	}
 	if (tv[0] >= '0' && tv[0] <= '9') || tv[0] == '-' {
-		return json.Valid(tv)
+		_, err := sismo.ParseExactJSONInt64(tv)
+		return err == nil
 	}
 	return false
 }
@@ -881,13 +1035,9 @@ func validateToolsListParams(raw json.RawMessage) error {
 				return err
 			}
 		case "cursor":
-			tv := trimJSONWhitespace(v)
-			if len(tv) == 0 || tv[0] != '"' {
-				return errors.New("cursor must be a string")
-			}
 			var s string
-			if err := json.Unmarshal(tv, &s); err != nil {
-				return errors.New("cursor must be a string")
+			if err := decodeStrictStringToken(v, &s); err != nil {
+				return errors.New("cursor must be a valid string")
 			}
 		default:
 			return fmt.Errorf("unexpected parameter %q", k)
@@ -915,7 +1065,7 @@ func handleInitialize(id json.RawMessage, version string, rawParams json.RawMess
 	}
 	rawProto, okProto := fields["protocolVersion"]
 	var protoReq string
-	if !okProto || len(trimJSONWhitespace(rawProto)) == 0 || trimJSONWhitespace(rawProto)[0] != '"' || json.Unmarshal(rawProto, &protoReq) != nil || strings.TrimSpace(protoReq) == "" {
+	if !okProto || decodeStrictStringToken(rawProto, &protoReq) != nil || strings.TrimSpace(protoReq) == "" {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: protocolVersion must be a non-empty string"}}, false
 	}
 	rawCaps, okCaps := fields["capabilities"]
@@ -939,11 +1089,11 @@ func handleInitialize(id json.RawMessage, version string, rawParams json.RawMess
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo: " + err.Error()}}, false
 	}
 	var clientName string
-	if rn, ok := clientFields["name"]; !ok || len(trimJSONWhitespace(rn)) == 0 || trimJSONWhitespace(rn)[0] != '"' || json.Unmarshal(rn, &clientName) != nil || strings.TrimSpace(clientName) == "" {
+	if rn, ok := clientFields["name"]; !ok || decodeStrictStringToken(rn, &clientName) != nil || strings.TrimSpace(clientName) == "" {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo.name must be a non-empty string"}}, false
 	}
 	var clientVer string
-	if rv, ok := clientFields["version"]; !ok || len(trimJSONWhitespace(rv)) == 0 || trimJSONWhitespace(rv)[0] != '"' || json.Unmarshal(rv, &clientVer) != nil || strings.TrimSpace(clientVer) == "" {
+	if rv, ok := clientFields["version"]; !ok || decodeStrictStringToken(rv, &clientVer) != nil || strings.TrimSpace(clientVer) == "" {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid initialize params: clientInfo.version must be a non-empty string"}}, false
 	}
 
@@ -973,15 +1123,15 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "sismo_recent",
-			Description: "List recent earthquakes from IGN Sismología official viewer datasets: spain (~30 days), canarias (~90 days), antarctica (~1 year), or world (notable highlights). Sorted newest first.",
+			Description: "List recent earthquakes from IGN Sismología official viewer datasets: spain (~30 days), canarias (~90 days), antarctica (~1 year, UTC-only), or world (notable highlights, UTC-only). Sorted newest first.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"dataset": map[string]any{"type": "string", "enum": sismo.ValidDatasets, "description": "IGN viewer dataset (default: spain)."},
-					"days":    map[string]any{"type": "integer", "minimum": 1, "maximum": 3650, "description": "Optional filter keeping events from the last N days."},
+					"days":    map[string]any{"type": "integer", "minimum": 1, "maximum": 3650, "description": "Optional inclusive window [now - N*24h, now] in days."},
 					"min_mag": map[string]any{"type": "number", "minimum": -2, "maximum": 10, "description": "Optional minimum magnitude filter."},
-					"search":  map[string]any{"type": "string", "minLength": 1, "description": "Optional accent-insensitive location or evid filter."},
+					"search":  map[string]any{"type": "string", "minLength": 1, "description": "Optional Latin-1/Extended-A accent-insensitive location or evid filter."},
 					"limit":   map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum events to return (default 30; 0 returns all matching)."},
 				},
 			},
@@ -989,7 +1139,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "sismo_near",
-			Description: "Find recent earthquakes within radius_km (Haversine great-circle distance) of WGS84 coordinates (lat, lon) in an IGN viewer dataset, sorted closest first.",
+			Description: "Find recent earthquakes within radius_km (full-precision Haversine great-circle distance) of WGS84 coordinates (lat, lon) in an IGN viewer dataset, sorted closest first.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -999,7 +1149,7 @@ func listTools() []toolDefinition {
 					"lon":       map[string]any{"type": "number", "minimum": -180, "maximum": 180, "description": "Longitude in decimal degrees (WGS84)."},
 					"radius_km": map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 20000, "description": "Search radius in kilometers (default 100)."},
 					"dataset":   map[string]any{"type": "string", "enum": sismo.ValidDatasets, "description": "IGN viewer dataset (default: spain)."},
-					"days":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3650, "description": "Optional filter keeping events from the last N days."},
+					"days":      map[string]any{"type": "integer", "minimum": 1, "maximum": 3650, "description": "Optional inclusive window [now - N*24h, now] in days."},
 					"min_mag":   map[string]any{"type": "number", "minimum": -2, "maximum": 10, "description": "Optional minimum magnitude filter."},
 					"limit":     map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum events to return (default 30; 0 returns all matching)."},
 				},
@@ -1008,14 +1158,14 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "sismo_canarias",
-			Description: "List Canary Islands seismic surveillance events (~90-day window) with seismic waveform links from IGN. Note: reports seismic surveillance only, not an official volcanic alert level.",
+			Description: "List IGN Canary Islands viewer seismic surveillance events (~90-day window, including waveform links and some offshore/mainland-adjacent events included by IGN upstream). Note: reports seismic surveillance only, not an official volcanic alert level.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"days":    map[string]any{"type": "integer", "minimum": 1, "maximum": 3650, "description": "Optional filter keeping events from the last N days."},
+					"days":    map[string]any{"type": "integer", "minimum": 1, "maximum": 3650, "description": "Optional inclusive window [now - N*24h, now] in days."},
 					"min_mag": map[string]any{"type": "number", "minimum": -2, "maximum": 10, "description": "Optional minimum magnitude filter."},
-					"search":  map[string]any{"type": "string", "minLength": 1, "description": "Optional accent-insensitive location or evid filter."},
+					"search":  map[string]any{"type": "string", "minLength": 1, "description": "Optional Latin-1/Extended-A accent-insensitive location or evid filter."},
 					"limit":   map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum events to return (default 30; 0 returns all matching)."},
 				},
 			},
@@ -1029,7 +1179,7 @@ func listTools() []toolDefinition {
 				"additionalProperties": false,
 				"properties": map[string]any{
 					"min_mag": map[string]any{"type": "number", "minimum": -2, "maximum": 10, "description": "Optional minimum magnitude filter."},
-					"search":  map[string]any{"type": "string", "minLength": 1, "description": "Optional accent-insensitive location or evid filter."},
+					"search":  map[string]any{"type": "string", "minLength": 1, "description": "Optional Latin-1/Extended-A accent-insensitive location or evid filter."},
 					"limit":   map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum events to return (default 30; 0 returns all matching)."},
 				},
 			},
@@ -1037,13 +1187,13 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "sismo_event",
-			Description: "Look up a single earthquake event by its IGN event ID (evid, e.g. es2026yqvbf) across all current IGN viewer datasets and the 10-day GeoRSS feed.",
+			Description: "Look up a single earthquake event by its IGN event ID (evid, e.g. es2026yqvbf) across all 4 IGN viewer datasets, falling back to the 10-day GeoRSS XML feed only when absent from viewer datasets.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"evid"},
 				"properties": map[string]any{
-					"evid": map[string]any{"type": "string", "minLength": 1, "pattern": `\S`, "description": "IGN seismic event identifier (e.g. es2026yqvbf)."},
+					"evid": map[string]any{"type": "string", "minLength": 1, "maxLength": 64, "pattern": `^[^\s\x00-\x1f\x7f-\x9f]+$`, "description": "IGN seismic event identifier without whitespace or control characters (e.g. es2026yqvbf)."},
 				},
 			},
 			Annotations: ro,
@@ -1075,13 +1225,9 @@ func parseStrictArgs(raw json.RawMessage, allowed map[string]bool) (map[string]j
 }
 
 func decodeString(raw json.RawMessage, name string) (string, error) {
-	trimmed := trimJSONWhitespace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '"' {
-		return "", fmt.Errorf("argument %q must be a string", name)
-	}
 	var s string
-	if err := json.Unmarshal(trimmed, &s); err != nil {
-		return "", fmt.Errorf("argument %q must be a string", name)
+	if err := decodeStrictStringToken(raw, &s); err != nil {
+		return "", fmt.Errorf("argument %q must be a valid string", name)
 	}
 	return s, nil
 }
@@ -1098,11 +1244,16 @@ func decodeIntegral(raw json.RawMessage, name string, minVal, maxVal int) (int, 
 	return int(n), nil
 }
 
-func decodeFloat(raw json.RawMessage, name string) (float64, error) {
+// decodeBoundedFloat validates raw JSON decimal tokens against exact rational bounds
+// BEFORE float64 conversion, rejecting rounding-bypass and nonzero underflow (M11).
+func decodeBoundedFloat(raw json.RawMessage, name string, minRat, maxRat *big.Rat, minExclusive bool) (float64, error) {
 	trimmed := trimJSONWhitespace(raw)
-	f, err := sismo.ParseExactJSONFloat64(trimmed)
-	if err != nil {
+	if len(trimmed) == 0 || trimmed[0] == '"' {
 		return 0, fmt.Errorf("argument %q must be a finite number", name)
+	}
+	f, err := sismo.ParseBoundedDecimal(string(trimmed), minRat, maxRat, minExclusive)
+	if err != nil {
+		return 0, fmt.Errorf("argument %q: %w", name, err)
 	}
 	return f, nil
 }
@@ -1213,7 +1364,7 @@ func decodeRecentArgs(rawArgs json.RawMessage, forceCanarias bool) (sismo.Recent
 		}
 	}
 	if r, ok := fields["min_mag"]; ok {
-		m, err := decodeFloat(r, "min_mag")
+		m, err := decodeBoundedFloat(r, "min_mag", sismo.MinMagRat, sismo.MaxMagRat, false)
 		if err != nil {
 			return opts, err
 		}
@@ -1251,7 +1402,7 @@ func decodeNearArgs(rawArgs json.RawMessage) (sismo.NearOptions, error) {
 	if !okLat {
 		return sismo.NearOptions{}, errors.New("lat is required")
 	}
-	lat, err := decodeFloat(rawLat, "lat")
+	lat, err := decodeBoundedFloat(rawLat, "lat", sismo.MinLatRat, sismo.MaxLatRat, false)
 	if err != nil {
 		return sismo.NearOptions{}, err
 	}
@@ -1259,7 +1410,7 @@ func decodeNearArgs(rawArgs json.RawMessage) (sismo.NearOptions, error) {
 	if !okLon {
 		return sismo.NearOptions{}, errors.New("lon is required")
 	}
-	lon, err := decodeFloat(rawLon, "lon")
+	lon, err := decodeBoundedFloat(rawLon, "lon", sismo.MinLonRat, sismo.MaxLonRat, false)
 	if err != nil {
 		return sismo.NearOptions{}, err
 	}
@@ -1272,12 +1423,9 @@ func decodeNearArgs(rawArgs json.RawMessage) (sismo.NearOptions, error) {
 		Limit:    30,
 	}
 	if r, ok := fields["radius_km"]; ok {
-		rad, err := decodeFloat(r, "radius_km")
+		rad, err := decodeBoundedFloat(r, "radius_km", sismo.ZeroRat, sismo.MaxRadiusRat, true)
 		if err != nil {
 			return opts, err
-		}
-		if rad <= 0 {
-			return opts, errors.New("radius_km must be greater than 0")
 		}
 		opts.RadiusKm = rad
 	}
@@ -1298,7 +1446,7 @@ func decodeNearArgs(rawArgs json.RawMessage) (sismo.NearOptions, error) {
 		}
 	}
 	if r, ok := fields["min_mag"]; ok {
-		m, err := decodeFloat(r, "min_mag")
+		m, err := decodeBoundedFloat(r, "min_mag", sismo.MinMagRat, sismo.MaxMagRat, false)
 		if err != nil {
 			return opts, err
 		}
@@ -1320,7 +1468,7 @@ func decodeFeedArgs(rawArgs json.RawMessage) (sismo.FeedOptions, error) {
 	}
 	opts := sismo.FeedOptions{Limit: 30}
 	if r, ok := fields["min_mag"]; ok {
-		m, err := decodeFloat(r, "min_mag")
+		m, err := decodeBoundedFloat(r, "min_mag", sismo.MinMagRat, sismo.MaxMagRat, false)
 		if err != nil {
 			return opts, err
 		}
@@ -1367,7 +1515,7 @@ func handleToolCall(ctx context.Context, client *sismo.Client, id json.RawMessag
 	}
 	rawName, okName := topFields["name"]
 	var toolName string
-	if !okName || len(trimJSONWhitespace(rawName)) == 0 || trimJSONWhitespace(rawName)[0] != '"' || json.Unmarshal(rawName, &toolName) != nil || strings.TrimSpace(toolName) == "" {
+	if !okName || decodeStrictStringToken(rawName, &toolName) != nil || strings.TrimSpace(toolName) == "" {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: name must be a non-empty string"}}
 	}
 	rawArgs := topFields["arguments"]

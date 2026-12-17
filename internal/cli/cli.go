@@ -35,7 +35,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 
 	if len(args) == 0 {
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsage(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
@@ -49,14 +49,14 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		if len(rest) > 0 {
 			return writeError(a.Stderr, EffectiveHumanFlag(rest), &sismo.ValidationError{Message: fmt.Sprintf("unexpected argument %q for %s", rest[0], cmd)})
 		}
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsage(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
 	case "help":
-		return a.runHelp(rest)
+		return a.runHelp(ctx, rest)
 	case "version", "--version":
-		return a.runVersion(rest)
+		return a.runVersion(ctx, rest)
 	case "recent":
 		return a.runRecent(ctx, rest, false)
 	case "canarias":
@@ -74,9 +74,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 }
 
-func (a *App) runHelp(args []string) int {
+func (a *App) runHelp(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsage(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
@@ -91,18 +91,18 @@ func (a *App) runHelp(args []string) int {
 	if !ok {
 		return writeError(a.Stderr, false, &sismo.ValidationError{Message: fmt.Sprintf("unknown help topic %q", args[0])})
 	}
-	if _, err := io.WriteString(a.Stdout, text); err != nil {
+	if err := writeContext(ctx, a.Stdout, []byte(text)); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
 }
 
-func (a *App) runVersion(args []string) int {
+func (a *App) runVersion(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("version")
 	var human bool
 	fs.BoolVar(&human, "human", false, "human-readable output")
-	pos, err := parseFlags(fs, args, map[string]bool{"--human": true, "-human": true}, nil, nil)
+	pos, err := parseFlags(fs, args, map[string]bool{"--human": true, "-human": true}, nil, nil, nil)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -110,12 +110,13 @@ func (a *App) runVersion(args []string) int {
 		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
 	}
 	if human {
-		if _, err := fmt.Fprintf(a.Stdout, "sismo-cli %s\n", sanitizeText(a.Version)); err != nil {
+		line := fmt.Sprintf("sismo-cli %s\n", sanitizeText(a.Version))
+		if err := writeContext(ctx, a.Stdout, []byte(line)); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, map[string]string{"name": "sismo-cli", "version": a.Version}); err != nil {
+	if err := writeJSON(ctx, a.Stdout, map[string]string{"name": "sismo-cli", "version": a.Version}); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -142,21 +143,21 @@ func (a *App) runRecent(ctx context.Context, args []string, forceCanarias bool) 
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet(cmdName)
 	var (
-		days    int
-		minMag  float64
-		dataset string
-		search  string
-		limit   int
-		human   bool
-		timeout time.Duration
+		daysRaw   string
+		minMagRaw string
+		dataset   string
+		search    string
+		limitRaw  string
+		human     bool
+		timeout   time.Duration
 	)
-	fs.IntVar(&days, "days", 0, "filter events from the last N days")
-	fs.Float64Var(&minMag, "min-mag", 0, "minimum magnitude filter")
+	fs.StringVar(&daysRaw, "days", "", "filter events from the last N days")
+	fs.StringVar(&minMagRaw, "min-mag", "", "minimum magnitude filter")
 	if !forceCanarias {
 		fs.StringVar(&dataset, "dataset", sismo.DatasetSpain, "dataset: spain, canarias, antarctica, world")
 	}
 	fs.StringVar(&search, "search", "", "accent-insensitive location or evid filter")
-	fs.IntVar(&limit, "limit", 30, "maximum events to return (0 for all)")
+	fs.StringVar(&limitRaw, "limit", "30", "maximum events to return (0 for all)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -168,13 +169,17 @@ func (a *App) runRecent(ctx context.Context, args []string, forceCanarias bool) 
 		"--limit": true, "-limit": true,
 		"--timeout": true, "-timeout": true,
 	}
+	nonEmptyFlags := map[string]bool{
+		"search": true, "days": true, "min-mag": true, "limit": true, "timeout": true,
+	}
 	if !forceCanarias {
 		valFlags["--dataset"] = true
 		valFlags["-dataset"] = true
+		nonEmptyFlags["dataset"] = true
 	}
 	signedNumFlags := map[string]bool{"--min-mag": true, "-min-mag": true}
 
-	pos, err := parseFlags(fs, args, boolFlags, valFlags, signedNumFlags)
+	pos, err := parseFlags(fs, args, boolFlags, valFlags, signedNumFlags, nonEmptyFlags)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -184,17 +189,19 @@ func (a *App) runRecent(ctx context.Context, args []string, forceCanarias bool) 
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("%s does not accept positional arguments (got %q)", cmdName, pos[0])})
 	}
-	emptyCheck := map[string]bool{"search": true}
-	if !forceCanarias {
-		emptyCheck["dataset"] = true
-	}
-	if err := rejectExplicitEmptyFlags(fs, emptyCheck); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
 	visited := visitedFlags(fs)
-	if visited["days"] && days <= 0 {
-		return writeError(a.Stderr, human, &sismo.ValidationError{Message: "--days must be greater than 0"})
+	days := 0
+	if visited["days"] {
+		d, err := sismo.ParseStrictBase10Int(daysRaw)
+		if err != nil || d <= 0 {
+			return writeError(a.Stderr, human, &sismo.ValidationError{Message: "--days must be a base-10 integer greater than 0"})
+		}
+		days = d
+	}
+	limit, err := sismo.ParseStrictBase10Int(limitRaw)
+	if err != nil {
+		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("invalid --limit %q: must be a base-10 integer", limitRaw)})
 	}
 
 	opts := sismo.RecentOptions{
@@ -207,7 +214,10 @@ func (a *App) runRecent(ctx context.Context, args []string, forceCanarias bool) 
 		opts.Dataset = sismo.DatasetCanarias
 	}
 	if visited["min-mag"] {
-		m := minMag
+		m, err := sismo.ParseBoundedDecimal(minMagRaw, sismo.MinMagRat, sismo.MaxMagRat, false)
+		if err != nil {
+			return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("invalid --min-mag %q: %v", minMagRaw, err)})
+		}
 		opts.MinMag = &m
 	}
 	if _, err := sismo.ValidateRecentOptions(opts); err != nil {
@@ -226,30 +236,30 @@ func (a *App) runRecent(ctx context.Context, args []string, forceCanarias bool) 
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
-	return a.emitEventList(res, human)
+	return a.emitEventList(ctx, res, human)
 }
 
 func (a *App) runNear(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("near")
 	var (
-		lat      float64
-		lon      float64
-		radiusKm float64
-		minMag   float64
-		days     int
-		dataset  string
-		limit    int
-		human    bool
-		timeout  time.Duration
+		latRaw      string
+		lonRaw      string
+		radiusKmRaw string
+		minMagRaw   string
+		daysRaw     string
+		dataset     string
+		limitRaw    string
+		human       bool
+		timeout     time.Duration
 	)
-	fs.Float64Var(&lat, "lat", 0, "latitude in decimal degrees (-90..90)")
-	fs.Float64Var(&lon, "lon", 0, "longitude in decimal degrees (-180..180)")
-	fs.Float64Var(&radiusKm, "radius-km", 100, "search radius in kilometers")
-	fs.Float64Var(&minMag, "min-mag", 0, "minimum magnitude filter")
-	fs.IntVar(&days, "days", 0, "filter events from the last N days")
+	fs.StringVar(&latRaw, "lat", "", "latitude in decimal degrees (-90..90)")
+	fs.StringVar(&lonRaw, "lon", "", "longitude in decimal degrees (-180..180)")
+	fs.StringVar(&radiusKmRaw, "radius-km", "100", "search radius in kilometers")
+	fs.StringVar(&minMagRaw, "min-mag", "", "minimum magnitude filter")
+	fs.StringVar(&daysRaw, "days", "", "filter events from the last N days")
 	fs.StringVar(&dataset, "dataset", sismo.DatasetSpain, "dataset: spain, canarias, antarctica, world")
-	fs.IntVar(&limit, "limit", 30, "maximum events to return (0 for all)")
+	fs.StringVar(&limitRaw, "limit", "30", "maximum events to return (0 for all)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -269,8 +279,12 @@ func (a *App) runNear(ctx context.Context, args []string) int {
 		"--lon": true, "-lon": true,
 		"--min-mag": true, "-min-mag": true,
 	}
+	nonEmptyFlags := map[string]bool{
+		"lat": true, "lon": true, "radius-km": true, "min-mag": true,
+		"days": true, "dataset": true, "limit": true, "timeout": true,
+	}
 
-	pos, err := parseFlags(fs, args, boolFlags, valFlags, signedNumFlags)
+	pos, err := parseFlags(fs, args, boolFlags, valFlags, signedNumFlags, nonEmptyFlags)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -280,19 +294,34 @@ func (a *App) runNear(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("near does not accept positional arguments (got %q)", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"dataset": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
 	visited := visitedFlags(fs)
 	if !visited["lat"] || !visited["lon"] {
 		return writeError(a.Stderr, human, &sismo.ValidationError{Message: "near requires both --lat and --lon"})
 	}
-	if visited["radius-km"] && radiusKm <= 0 {
-		return writeError(a.Stderr, human, &sismo.ValidationError{Message: "--radius-km must be greater than 0"})
+	lat, err := sismo.ParseBoundedDecimal(latRaw, sismo.MinLatRat, sismo.MaxLatRat, false)
+	if err != nil {
+		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("invalid --lat %q: %v", latRaw, err)})
 	}
-	if visited["days"] && days <= 0 {
-		return writeError(a.Stderr, human, &sismo.ValidationError{Message: "--days must be greater than 0"})
+	lon, err := sismo.ParseBoundedDecimal(lonRaw, sismo.MinLonRat, sismo.MaxLonRat, false)
+	if err != nil {
+		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("invalid --lon %q: %v", lonRaw, err)})
+	}
+	radiusKm, err := sismo.ParseBoundedDecimal(radiusKmRaw, sismo.ZeroRat, sismo.MaxRadiusRat, true)
+	if err != nil {
+		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("invalid --radius-km %q: %v", radiusKmRaw, err)})
+	}
+	days := 0
+	if visited["days"] {
+		d, err := sismo.ParseStrictBase10Int(daysRaw)
+		if err != nil || d <= 0 {
+			return writeError(a.Stderr, human, &sismo.ValidationError{Message: "--days must be a base-10 integer greater than 0"})
+		}
+		days = d
+	}
+	limit, err := sismo.ParseStrictBase10Int(limitRaw)
+	if err != nil {
+		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("invalid --limit %q: must be a base-10 integer", limitRaw)})
 	}
 
 	opts := sismo.NearOptions{
@@ -304,7 +333,10 @@ func (a *App) runNear(ctx context.Context, args []string) int {
 		Limit:    limit,
 	}
 	if visited["min-mag"] {
-		m := minMag
+		m, err := sismo.ParseBoundedDecimal(minMagRaw, sismo.MinMagRat, sismo.MaxMagRat, false)
+		if err != nil {
+			return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("invalid --min-mag %q: %v", minMagRaw, err)})
+		}
 		opts.MinMag = &m
 	}
 	if _, err := sismo.ValidateNearOptions(opts); err != nil {
@@ -317,22 +349,22 @@ func (a *App) runNear(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
-	return a.emitEventList(res, human)
+	return a.emitEventList(ctx, res, human)
 }
 
 func (a *App) runFeed(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("feed")
 	var (
-		minMag  float64
-		search  string
-		limit   int
-		human   bool
-		timeout time.Duration
+		minMagRaw string
+		search    string
+		limitRaw  string
+		human     bool
+		timeout   time.Duration
 	)
-	fs.Float64Var(&minMag, "min-mag", 0, "minimum magnitude filter")
+	fs.StringVar(&minMagRaw, "min-mag", "", "minimum magnitude filter")
 	fs.StringVar(&search, "search", "", "accent-insensitive location or evid filter")
-	fs.IntVar(&limit, "limit", 30, "maximum events to return (0 for all)")
+	fs.StringVar(&limitRaw, "limit", "30", "maximum events to return (0 for all)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
 
@@ -344,8 +376,11 @@ func (a *App) runFeed(ctx context.Context, args []string) int {
 		"--timeout": true, "-timeout": true,
 	}
 	signedNumFlags := map[string]bool{"--min-mag": true, "-min-mag": true}
+	nonEmptyFlags := map[string]bool{
+		"min-mag": true, "search": true, "limit": true, "timeout": true,
+	}
 
-	pos, err := parseFlags(fs, args, boolFlags, valFlags, signedNumFlags)
+	pos, err := parseFlags(fs, args, boolFlags, valFlags, signedNumFlags, nonEmptyFlags)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -355,17 +390,22 @@ func (a *App) runFeed(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("feed does not accept positional arguments (got %q)", pos[0])})
 	}
-	if err := rejectExplicitEmptyFlags(fs, map[string]bool{"search": true}); err != nil {
-		return writeError(a.Stderr, human, err)
-	}
 
 	visited := visitedFlags(fs)
+	limit, err := sismo.ParseStrictBase10Int(limitRaw)
+	if err != nil {
+		return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("invalid --limit %q: must be a base-10 integer", limitRaw)})
+	}
+
 	opts := sismo.FeedOptions{
 		Search: search,
 		Limit:  limit,
 	}
 	if visited["min-mag"] {
-		m := minMag
+		m, err := sismo.ParseBoundedDecimal(minMagRaw, sismo.MinMagRat, sismo.MaxMagRat, false)
+		if err != nil {
+			return writeError(a.Stderr, human, &sismo.ValidationError{Message: fmt.Sprintf("invalid --min-mag %q: %v", minMagRaw, err)})
+		}
 		opts.MinMag = &m
 	}
 	if _, err := sismo.ValidateFeedOptions(opts); err != nil {
@@ -378,7 +418,7 @@ func (a *App) runFeed(ctx context.Context, args []string) int {
 	if err != nil {
 		return writeError(a.Stderr, human, err)
 	}
-	return a.emitEventList(res, human)
+	return a.emitEventList(ctx, res, human)
 }
 
 func (a *App) runEvent(ctx context.Context, args []string) int {
@@ -393,8 +433,9 @@ func (a *App) runEvent(ctx context.Context, args []string) int {
 
 	boolFlags := map[string]bool{"--human": true, "-human": true}
 	valFlags := map[string]bool{"--timeout": true, "-timeout": true}
+	nonEmptyFlags := map[string]bool{"timeout": true}
 
-	pos, err := parseFlags(fs, args, boolFlags, valFlags, nil)
+	pos, err := parseFlags(fs, args, boolFlags, valFlags, nil, nonEmptyFlags)
 	if err != nil {
 		return writeError(a.Stderr, humanHint, err)
 	}
@@ -415,25 +456,25 @@ func (a *App) runEvent(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderEventDetailHuman(a.Stdout, res); err != nil {
+		if err := renderEventDetailHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
 }
 
-func (a *App) emitEventList(res *sismo.EventListResult, human bool) int {
+func (a *App) emitEventList(ctx context.Context, res *sismo.EventListResult, human bool) int {
 	if human {
-		if err := renderEventListHuman(a.Stdout, res); err != nil {
+		if err := renderEventListHuman(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSON(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -451,19 +492,6 @@ func visitedFlags(fs *flag.FlagSet) map[string]bool {
 		m[f.Name] = true
 	})
 	return m
-}
-
-func rejectExplicitEmptyFlags(fs *flag.FlagSet, names map[string]bool) error {
-	var foundErr error
-	fs.Visit(func(f *flag.Flag) {
-		if foundErr != nil {
-			return
-		}
-		if names[f.Name] && strings.TrimSpace(f.Value.String()) == "" {
-			foundErr = &sismo.ValidationError{Message: fmt.Sprintf("--%s must not be empty", f.Name)}
-		}
-	})
-	return foundErr
 }
 
 // EffectiveHumanFlag mirrors Go's flag bool parsing (strconv.ParseBool, respecting "--")
@@ -499,10 +527,15 @@ func isSignedNumberToken(s string) bool {
 	return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
+func flagBaseName(tok string) string {
+	return strings.TrimLeft(tok, "-")
+}
+
 // parseFlags allows flags and positional arguments in any order, strictly enforces "--",
 // accepts signed negative numeric tokens for numeric flags (e.g. --lon -3.5986),
+// rejects empty/whitespace values on every occurrence of nonEmptyFlags (L07),
 // and rejects option-looking tokens after value-taking flags.
-func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumFlags map[string]bool) ([]string, error) {
+func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumFlags, nonEmptyFlags map[string]bool) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
 
@@ -519,7 +552,16 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumF
 		if tok == "-h" || tok == "--help" {
 			return nil, &sismo.ValidationError{Message: fmt.Sprintf("run 'sismo help %s' for command usage", fs.Name())}
 		}
-		if strings.Contains(tok, "=") {
+		if eq := strings.IndexByte(tok, '='); eq >= 0 {
+			namePart := tok[:eq]
+			valPart := tok[eq+1:]
+			if !boolFlags[namePart] && !valFlags[namePart] {
+				return nil, &sismo.ValidationError{Message: fmt.Sprintf("unknown flag %q", namePart)}
+			}
+			base := flagBaseName(namePart)
+			if nonEmptyFlags[base] && strings.TrimSpace(valPart) == "" {
+				return nil, &sismo.ValidationError{Message: fmt.Sprintf("--%s must not be empty", base)}
+			}
 			flagArgs = append(flagArgs, tok)
 			continue
 		}
@@ -535,6 +577,10 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumF
 			if next == "--" || (strings.HasPrefix(next, "-") && next != "-" && !(signedNumFlags[tok] && isSignedNumberToken(next))) {
 				return nil, &sismo.ValidationError{Message: fmt.Sprintf("flag %s requires a value (got option %q; pass %s=%s for a literal leading dash)", tok, next, tok, next)}
 			}
+			base := flagBaseName(tok)
+			if nonEmptyFlags[base] && strings.TrimSpace(next) == "" {
+				return nil, &sismo.ValidationError{Message: fmt.Sprintf("--%s must not be empty", base)}
+			}
 			flagArgs = append(flagArgs, tok, next)
 			i++
 			continue
@@ -549,7 +595,7 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedNumF
 	return posArgs, nil
 }
 
-func writeUsage(w io.Writer) error {
+func writeUsage(ctx context.Context, w io.Writer) error {
 	const usage = `sismo — Spain IGN Sismología CLI & read-only stdio MCP server
 
 Usage:
@@ -575,32 +621,33 @@ Exit codes:
   2  Invalid arguments, flags, coordinates, or invalid SISMO_BASE_URL
   3  Event ID not found
 `
-	_, err := io.WriteString(w, usage)
-	return err
+	return writeContext(ctx, w, []byte(usage))
 }
 
 func commandHelpText(cmd string) (string, bool) {
 	switch cmd {
 	case "recent":
 		return "Usage: sismo recent [--dataset spain|canarias|antarctica|world] [--days <n>] [--min-mag <f>] [--search <q>] [--limit 30] [--human] [--timeout 25s]\n" +
-			"Queries IGN's official viewer datasets (spain ~30d, canarias ~90d, antarctica ~1y, world highlights). Default --limit 30 (0 = all).\n", true
+			"Queries IGN's official viewer datasets (spain ~30d, canarias ~90d, antarctica ~1y UTC-only, world highlights UTC-only). Default --limit 30 (0 = all).\n", true
 	case "near":
 		return "Usage: sismo near --lat <lat> --lon <lon> [--radius-km 100] [--min-mag <f>] [--days <n>] [--dataset spain|canarias|antarctica|world] [--limit 30] [--human] [--timeout 25s]\n" +
-			"Finds seismic events within --radius-km (Haversine great-circle distance) sorted closest first.\n", true
+			"Finds seismic events within --radius-km (full-precision Haversine great-circle distance) sorted closest first.\n", true
 	case "canarias":
 		return "Usage: sismo canarias [--days <n>] [--min-mag <f>] [--search <q>] [--limit 30] [--human] [--timeout 25s]\n" +
-			"Queries IGN's Canary Islands ~90-day seismic surveillance dataset (includes seismic waveform links).\n" +
+			"Queries IGN's Canary Islands ~90-day seismic surveillance viewer dataset (includes seismic waveform links and some offshore/mainland-adjacent events included upstream).\n" +
 			"Note: IGN's public endpoints do not publish an official volcanic alert level (semáforo volcánico).\n", true
 	case "feed":
 		return "Usage: sismo feed [--min-mag <f>] [--search <q>] [--limit 30] [--human] [--timeout 25s]\n" +
 			"Queries IGN's official 10-day GeoRSS XML earthquake feed (https://www.ign.es/ign/RssTools/sismologia.xml).\n", true
 	case "event":
 		return "Usage: sismo event <evid> [--human] [--timeout 25s]\n" +
-			"Looks up one earthquake event by IGN event ID across all current IGN viewer datasets and the 10-day GeoRSS feed.\n", true
+			"Looks up one earthquake event by IGN event ID across all 4 IGN viewer datasets, falling back to the 10-day GeoRSS XML feed only when absent from viewer datasets.\n", true
 	case "mcp":
 		return "Usage: sismo mcp\nRun the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout.\n", true
 	case "version":
 		return "Usage: sismo version [--human]\nPrint the CLI version.\n", true
+	case "help":
+		return "Usage: sismo help [command]\nShow general usage or detailed help for one command (recent, near, canarias, feed, event, mcp, version, help).\n", true
 	default:
 		return "", false
 	}
