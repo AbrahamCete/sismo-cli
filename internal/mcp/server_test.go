@@ -520,3 +520,69 @@ func TestMCPSIGTERMExitsPromptlyOnStalledStdout(t *testing.T) {
 		t.Fatal("serveStdio hung on stalled stdout after context cancellation")
 	}
 }
+
+func TestMCPReviewRemediations(t *testing.T) {
+	t.Run("sismo_feed tool description documents notable threshold and sismo_recent", func(t *testing.T) {
+		srv := newMCPFixtureServer(t, nil)
+		defer srv.Close()
+		client := sismo.NewClient(sismo.WithBaseURL(srv.URL), sismo.WithRetryDelay(0))
+
+		resps := runSession(t, client, initLine, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+		tools := resps[1]["result"].(map[string]any)["tools"].([]any)
+		var feedDesc string
+		for _, rawT := range tools {
+			tm := rawT.(map[string]any)
+			if tm["name"] == "sismo_feed" {
+				feedDesc = strings.ToLower(tm["description"].(string))
+			}
+		}
+		if !strings.Contains(feedDesc, "notable") || !strings.Contains(feedDesc, "sismo_recent") {
+			t.Fatalf("sismo_feed description should document notable/above-threshold scope and reference sismo_recent, got %q", feedDesc)
+		}
+	})
+
+	t.Run("sismo_recent days exceeding dataset coverage surfaces warning", func(t *testing.T) {
+		srv := newMCPFixtureServer(t, nil)
+		defer srv.Close()
+		now := time.Date(2026, 12, 17, 17, 0, 0, 0, time.UTC)
+		client := sismo.NewClient(sismo.WithBaseURL(srv.URL), sismo.WithNowFunc(func() time.Time { return now }), sismo.WithRetryDelay(0))
+
+		resps := runSession(t, client,
+			initLine,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sismo_recent","arguments":{"dataset":"spain","days":365}}}`,
+		)
+		res := resps[1]["result"].(map[string]any)
+		txt := res["content"].([]any)[0].(map[string]any)["text"].(string)
+		if !strings.Contains(txt, "~30 days") {
+			t.Fatalf("expected ~30 days coverage warning in MCP response, got:\n%s", txt)
+		}
+	})
+
+	t.Run("sismo_recent min_mag on all-missing-magnitude dataset returns structured upstream_error", func(t *testing.T) {
+		noMagJS := `var tproximos={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.5,37.1]},"properties":{"evid":"esNoMag","mag":null,"fecha":"2026-12-17 15:00:00","loc":"GRANADA"}}
+]};
+var tproximos_canarias={"type":"FeatureCollection","features":[]};
+var tproximos_antartida={"type":"FeatureCollection","features":[]};
+var tmundiales={"type":"FeatureCollection","features":[]};`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(noMagJS))
+		}))
+		defer srv.Close()
+		now := time.Date(2026, 12, 17, 17, 0, 0, 0, time.UTC)
+		client := sismo.NewClient(sismo.WithBaseURL(srv.URL), sismo.WithNowFunc(func() time.Time { return now }), sismo.WithRetryDelay(0))
+
+		resps := runSession(t, client,
+			initLine,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sismo_recent","arguments":{"min_mag":2.5}}}`,
+		)
+		res := resps[1]["result"].(map[string]any)
+		if isErr, _ := res["isError"].(bool); !isErr {
+			t.Fatalf("expected isError=true for all-missing-magnitude min_mag query, got %+v", res)
+		}
+		txt := res["content"].([]any)[0].(map[string]any)["text"].(string)
+		if !strings.Contains(txt, `"upstream_error"`) {
+			t.Fatalf("expected upstream_error code, got:\n%s", txt)
+		}
+	})
+}

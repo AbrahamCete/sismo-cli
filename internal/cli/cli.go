@@ -605,7 +605,7 @@ Commands:
   recent                          Recent earthquakes from IGN viewer datasets (default: spain ~30d)
   near --lat <lat> --lon <lon>    Earthquakes within a radius (km) around WGS84 coordinates
   canarias                        Canary Islands seismic surveillance (~90d, includes waveform links)
-  feed                            Official 10-day IGN GeoRSS XML feed
+  feed                            Official 10-day IGN GeoRSS XML feed (notable/above-threshold events only)
   event <evid>                    Look up one earthquake event by IGN event ID (evid)
   mcp                             Run read-only JSON-RPC 2.0 MCP server over stdio
   version                         Print CLI version
@@ -638,7 +638,8 @@ func commandHelpText(cmd string) (string, bool) {
 			"Note: IGN's public endpoints do not publish an official volcanic alert level (semáforo volcánico).\n", true
 	case "feed":
 		return "Usage: sismo feed [--min-mag <f>] [--search <q>] [--limit 30] [--human] [--timeout 25s]\n" +
-			"Queries IGN's official 10-day GeoRSS XML earthquake feed (https://www.ign.es/ign/RssTools/sismologia.xml).\n", true
+			"Queries IGN's official 10-day GeoRSS XML earthquake feed (https://www.ign.es/ign/RssTools/sismologia.xml).\n" +
+			"Note: IGN's RSS feed only publishes notable/above-threshold earthquakes (not complete microseismicity); use 'sismo recent' for the full catalog.\n", true
 	case "event":
 		return "Usage: sismo event <evid> [--human] [--timeout 25s]\n" +
 			"Looks up one earthquake event by IGN event ID across all 4 IGN viewer datasets, falling back to the 10-day GeoRSS XML feed only when absent from viewer datasets.\n", true

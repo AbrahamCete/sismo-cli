@@ -1173,7 +1173,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "sismo_feed",
-			Description: "Fetch IGN's official 10-day GeoRSS XML earthquake feed (https://www.ign.es/ign/RssTools/sismologia.xml).",
+			Description: "Fetch IGN's official 10-day GeoRSS XML earthquake feed (https://www.ign.es/ign/RssTools/sismologia.xml). Note: IGN's RSS feed only publishes notable/above-threshold earthquakes, not complete microseismicity; use sismo_recent for the full seismic catalog.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,

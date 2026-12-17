@@ -81,6 +81,32 @@ func datasetCoverage(dataset string) string {
 	}
 }
 
+func datasetRollingCoverageDays(dataset string) int {
+	switch dataset {
+	case DatasetSpain:
+		return 30
+	case DatasetCanarias:
+		return 90
+	case DatasetAntarctica:
+		return 365
+	case DatasetFeed:
+		return 10
+	default:
+		return 0
+	}
+}
+
+func daysCoverageWarning(dataset string, days int) string {
+	if days <= 0 {
+		return ""
+	}
+	maxWindow := datasetRollingCoverageDays(dataset)
+	if maxWindow <= 0 || days <= maxWindow {
+		return ""
+	}
+	return fmt.Sprintf("requested --days %d exceeds the upstream %s dataset rolling window (~%d days); older events are not available from this dataset", days, dataset, maxWindow)
+}
+
 // ValidateDataset verifies a viewer dataset name.
 func ValidateDataset(dataset string) (string, error) {
 	d := strings.ToLower(strings.TrimSpace(dataset))
@@ -1374,9 +1400,27 @@ func parseGeoRSSDetailed(body []byte) (parsedDatasetResult, error) {
 	}
 
 	events, dupWarns := deduplicateEvents(events, DatasetFeed)
+
+	parsedMagCount := 0
+	unparsedDescCount := 0
+	for _, ev := range events {
+		if ev.Magnitude != nil {
+			parsedMagCount++
+		}
+		if hasQualityNote(ev.QualityNotes, "unexpected_rss_description_format") {
+			unparsedDescCount++
+		}
+	}
+	if len(events) > 0 && parsedMagCount == 0 {
+		return parsedDatasetResult{}, &UpstreamError{Message: fmt.Sprintf("IGN GeoRSS feed contained %d item(s) but none had a parseable magnitude in <description> (upstream format may have changed)", len(events))}
+	}
+
 	var warnings []string
 	if skipped > 0 {
 		warnings = append(warnings, fmt.Sprintf("skipped %d malformed upstream GeoRSS item(s)", skipped))
+	}
+	if unparsedDescCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d GeoRSS item(s) had unexpected <description> format (missing or unparseable magnitude/location)", unparsedDescCount))
 	}
 	warnings = append(warnings, dupWarns...)
 	sortEventsByTimeDesc(events)
@@ -1490,10 +1534,13 @@ func normalizeRSSItem(item rssItem) (ev Event, skippedID string, ok bool) {
 		return Event{}, evid, false
 	}
 
-	mag, magInvalid, loc := parseRSSDescription(item.Description)
+	mag, magType, magInvalid, loc, descUnexpected := parseRSSDescription(item.Description)
 	var notes []string
 	if magInvalid {
 		notes = append(notes, "invalid_magnitude_omitted")
+	}
+	if descUnexpected {
+		notes = append(notes, "unexpected_rss_description_format")
 	}
 
 	detailURL, detailNote := sanitizeHTTPURL(link, "invalid_detail_url_omitted")
@@ -1507,18 +1554,19 @@ func normalizeRSSItem(item rssItem) (ev Event, skippedID string, ok bool) {
 	}
 
 	return Event{
-		EventID:      evid,
-		Dataset:      DatasetFeed,
-		TimeUTC:      timeUTCStr,
-		TimeLocal:    localStr,
-		Timezone:     tz,
-		Latitude:     lat,
-		Longitude:    lon,
-		Magnitude:    mag,
-		Location:     loc,
-		DetailURL:    detailURL,
-		QualityNotes: notes,
-		parsedUTC:    utcTime,
+		EventID:       evid,
+		Dataset:       DatasetFeed,
+		TimeUTC:       timeUTCStr,
+		TimeLocal:     localStr,
+		Timezone:      tz,
+		Latitude:      lat,
+		Longitude:     lon,
+		Magnitude:     mag,
+		MagnitudeType: magType,
+		Location:      loc,
+		DetailURL:     detailURL,
+		QualityNotes:  notes,
+		parsedUTC:     utcTime,
 	}, "", true
 }
 
@@ -1535,9 +1583,9 @@ func parseRSSTimestamp(title, desc string) (time.Time, bool) {
 	if idx := strings.Index(title, ":"); idx >= 0 {
 		candidates = append(candidates, strings.TrimSpace(title[idx+1:]))
 	}
-	if idx := strings.Index(desc, "en la fecha "); idx >= 0 {
+	if idx := indexFoldASCII(desc, "en la fecha "); idx >= 0 {
 		rest := desc[idx+len("en la fecha "):]
-		if end := strings.Index(rest, " en la siguiente"); end >= 0 {
+		if end := indexFoldASCII(rest, " en la siguiente"); end >= 0 {
 			rest = rest[:end]
 		}
 		candidates = append(candidates, strings.TrimSpace(rest))
@@ -1602,28 +1650,134 @@ func parseDigits(s string) (int, bool) {
 	return v, true
 }
 
-func parseRSSDescription(desc string) (mag *float64, magInvalid bool, loc string) {
-	if idx := strings.Index(desc, "magnitud "); idx >= 0 {
-		rest := desc[idx+len("magnitud "):]
-		fields := strings.Fields(rest)
-		if len(fields) > 0 {
-			tok := strings.TrimRight(fields[0], ",.;")
-			if f, err := ParseBoundedDecimal(tok, MinMagRat, MaxMagRat, false); err == nil {
-				mag = &f
-			} else if tok != "" {
-				magInvalid = true
-			}
-		}
-		if enIdx := strings.Index(rest, " en "); enIdx >= 0 {
-			locRest := rest[enIdx+len(" en "):]
-			if dateIdx := strings.Index(locRest, " en la fecha"); dateIdx >= 0 {
-				loc = strings.TrimSpace(locRest[:dateIdx])
-			} else {
-				loc = strings.TrimSpace(locRest)
-			}
+// indexFoldASCII returns the byte index of the first ASCII case-insensitive match
+// of asciiSub inside s, or -1 if absent. Because asciiSub is strictly ASCII, byte
+// offsets into s are guaranteed valid even when s contains multi-byte UTF-8 runes.
+func indexFoldASCII(s, asciiSub string) int {
+	subLen := len(asciiSub)
+	if subLen == 0 {
+		return 0
+	}
+	if subLen > len(s) {
+		return -1
+	}
+	for i := 0; i <= len(s)-subLen; i++ {
+		if equalFoldASCII(s[i:i+subLen], asciiSub) {
+			return i
 		}
 	}
-	return mag, magInvalid, loc
+	return -1
+}
+
+func findMagnitudRest(desc string) (string, bool) {
+	const kw = "magnitud"
+	offset := 0
+	for offset <= len(desc)-len(kw) {
+		rel := indexFoldASCII(desc[offset:], kw)
+		if rel < 0 {
+			return "", false
+		}
+		idx := offset + rel
+		// Require a word boundary before "magnitud".
+		if idx > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(desc[:idx])
+			if unicode.IsLetter(prev) || unicode.IsDigit(prev) {
+				offset = idx + len(kw)
+				continue
+			}
+		}
+		after := idx + len(kw)
+		if after >= len(desc) {
+			return "", false
+		}
+		// Allow optional ":" followed by whitespace, or whitespace directly after "magnitud".
+		if desc[after] == ':' {
+			after++
+		}
+		if after < len(desc) {
+			next, _ := utf8.DecodeRuneInString(desc[after:])
+			if unicode.IsSpace(next) {
+				return desc[after:], true
+			}
+		}
+		offset = idx + len(kw)
+	}
+	return "", false
+}
+
+func isRSSMagTypeToken(raw string) bool {
+	tok := strings.Trim(raw, "(),.;:")
+	if len(tok) == 0 || len(tok) > 8 {
+		return false
+	}
+	if tok[0] != 'm' && tok[0] != 'M' {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeRSSDecimalToken(raw string) string {
+	tok := strings.TrimRight(raw, ",.;:")
+	if strings.Count(tok, ",") == 1 && !strings.Contains(tok, ".") {
+		tok = strings.Replace(tok, ",", ".", 1)
+	}
+	return tok
+}
+
+func hasQualityNote(notes []string, target string) bool {
+	for _, n := range notes {
+		if n == target {
+			return true
+		}
+	}
+	return false
+}
+
+func parseRSSDescription(desc string) (mag *float64, magType string, magInvalid bool, loc string, descUnexpected bool) {
+	rest, found := findMagnitudRest(desc)
+	if !found {
+		return nil, "", false, "", true
+	}
+
+	fields := strings.Fields(rest)
+	if len(fields) > 0 {
+		tok0 := normalizeRSSDecimalToken(fields[0])
+		if f, err := ParseBoundedDecimal(tok0, MinMagRat, MaxMagRat, false); err == nil {
+			mag = &f
+			if len(fields) > 1 && isRSSMagTypeToken(fields[1]) {
+				magType = strings.Trim(fields[1], "(),.;:")
+			}
+		} else if len(fields) > 1 && isRSSMagTypeToken(fields[0]) {
+			tok1 := normalizeRSSDecimalToken(fields[1])
+			if f2, err2 := ParseBoundedDecimal(tok1, MinMagRat, MaxMagRat, false); err2 == nil {
+				mag = &f2
+				magType = strings.Trim(fields[0], "(),.;:")
+			} else if tok1 != "" {
+				magInvalid = true
+			}
+		} else if tok0 != "" {
+			magInvalid = true
+		}
+	}
+
+	locScope := rest
+	if dateIdx := indexFoldASCII(locScope, " en la fecha"); dateIdx >= 0 {
+		locScope = locScope[:dateIdx]
+	} else if nextIdx := indexFoldASCII(locScope, " en la siguiente"); nextIdx >= 0 {
+		locScope = locScope[:nextIdx]
+	}
+	if enIdx := indexFoldASCII(locScope, " en "); enIdx >= 0 {
+		loc = strings.TrimSpace(locScope[enIdx+len(" en "):])
+	}
+
+	descUnexpected = (mag == nil || loc == "")
+	return mag, magType, magInvalid, loc, descUnexpected
 }
 
 // deduplicateEvents removes duplicate event IDs within one dataset using the same
@@ -1751,20 +1905,34 @@ func inRollingDaysWindow(eventUTC, nowUTC time.Time, days int) bool {
 	return !eventUTC.Before(cutoff) && !eventUTC.After(nowUTC)
 }
 
-func filterEvents(events []Event, now time.Time, days int, minMag *float64, search string, limit int) (int, []Event) {
+type filterResult struct {
+	totalMatching            int
+	events                   []Event
+	excludedMissingMagnitude int
+	inWindowWithMagnitude    int
+}
+
+func filterEvents(events []Event, now time.Time, days int, minMag *float64, search string, limit int) filterResult {
 	nowUTC := now.UTC()
 	foldedQuery := ""
 	if strings.TrimSpace(search) != "" {
 		foldedQuery = foldText(search)
 	}
 
-	matched := make([]Event, 0)
+	res := filterResult{
+		events: make([]Event, 0),
+	}
 	for _, ev := range events {
 		if !inRollingDaysWindow(ev.parsedUTC, nowUTC, days) {
 			continue
 		}
 		if minMag != nil {
-			if ev.Magnitude == nil || *ev.Magnitude < *minMag {
+			if ev.Magnitude == nil {
+				res.excludedMissingMagnitude++
+				continue
+			}
+			res.inWindowWithMagnitude++
+			if *ev.Magnitude < *minMag {
 				continue
 			}
 		}
@@ -1774,14 +1942,24 @@ func filterEvents(events []Event, now time.Time, days int, minMag *float64, sear
 				continue
 			}
 		}
-		matched = append(matched, ev)
+		res.events = append(res.events, ev)
 	}
 
-	total := len(matched)
-	if limit > 0 && len(matched) > limit {
-		matched = matched[:limit]
+	res.totalMatching = len(res.events)
+	if limit > 0 && len(res.events) > limit {
+		res.events = res.events[:limit]
 	}
-	return total, matched
+	return res
+}
+
+func applyMinMagFilterDiagnostics(minMag *float64, excludedMissingMag, withMag int, scope string, warnings []string) ([]string, error) {
+	if minMag == nil || excludedMissingMag == 0 {
+		return warnings, nil
+	}
+	if withMag == 0 {
+		return nil, &UpstreamError{Message: fmt.Sprintf("cannot apply --min-mag filter: all %d %s event(s) had missing or unparseable magnitude", excludedMissingMag, scope)}
+	}
+	return append(warnings, fmt.Sprintf("excluded %d event(s) with missing or unparseable magnitude while applying --min-mag", excludedMissingMag)), nil
 }
 
 // foldText normalizes Unicode strings to lowercase ASCII-folded alphanumeric tokens,

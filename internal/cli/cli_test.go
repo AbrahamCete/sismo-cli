@@ -297,3 +297,92 @@ func TestCLIValidationAndHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIReviewRemediations(t *testing.T) {
+	t.Run("feed with all unparseable descriptions exits 1 instead of count 0 exit 0", func(t *testing.T) {
+		badFeedXML := `<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#" version="2.0">
+  <channel>
+    <title>GeoRSS Sismología IGN</title>
+    <item>
+      <title>-Info.terremoto: 17/12/2026 13:47:20</title>
+      <link>http://www.ign.es/detail?evid=esChanged1</link>
+      <description>Completely changed upstream description without expected keywords</description>
+      <geo:lat>36.9286</geo:lat>
+      <geo:long>-10.6894</geo:long>
+    </item>
+  </channel>
+</rss>`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(badFeedXML))
+		}))
+		defer srv.Close()
+
+		app, _, errOut := newTestApp(t, srv)
+		if code := app.Run(context.Background(), []string{"feed", "--min-mag", "2.5"}); code != ExitUpstream {
+			t.Fatalf("expected ExitUpstream(1) when all feed descriptions fail parsing, got %d stderr=%s", code, errOut.String())
+		}
+	})
+
+	t.Run("recent --days 365 on spain warns in JSON and human output", func(t *testing.T) {
+		srv := newCLIFixtureServer(t)
+		defer srv.Close()
+
+		appJSON, outJSON, errJSON := newTestApp(t, srv)
+		if code := appJSON.Run(context.Background(), []string{"recent", "--days", "365"}); code != ExitOK {
+			t.Fatalf("recent --days 365 failed: exit=%d stderr=%s", code, errJSON.String())
+		}
+		var res sismo.EventListResult
+		if err := json.Unmarshal(outJSON.Bytes(), &res); err != nil {
+			t.Fatalf("invalid JSON: %v", err)
+		}
+		if len(res.Warnings) == 0 || !strings.Contains(strings.Join(res.Warnings, " "), "~30 days") {
+			t.Fatalf("expected ~30 days coverage warning in JSON, got %+v", res.Warnings)
+		}
+
+		appHuman, outHuman, errHuman := newTestApp(t, srv)
+		if code := appHuman.Run(context.Background(), []string{"recent", "--days", "365", "--human"}); code != ExitOK {
+			t.Fatalf("recent --days 365 --human failed: exit=%d stderr=%s", code, errHuman.String())
+		}
+		if !strings.Contains(outHuman.String(), "Warning:") || !strings.Contains(outHuman.String(), "~30 days") {
+			t.Fatalf("expected Warning line in human output, got:\n%s", outHuman.String())
+		}
+	})
+
+	t.Run("feed help documents notable threshold and points to recent", func(t *testing.T) {
+		srv := newCLIFixtureServer(t)
+		defer srv.Close()
+
+		app, out, errOut := newTestApp(t, srv)
+		if code := app.Run(context.Background(), []string{"help", "feed"}); code != ExitOK {
+			t.Fatalf("help feed failed: exit=%d stderr=%s", code, errOut.String())
+		}
+		helpText := strings.ToLower(out.String())
+		if !strings.Contains(helpText, "notable") || !strings.Contains(helpText, "recent") {
+			t.Fatalf("help feed must document notable/above-threshold scope and point to recent, got:\n%s", out.String())
+		}
+	})
+
+	t.Run("event --human renders cross-dataset discrepancy warnings", func(t *testing.T) {
+		conflictJS := `var tproximos={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-18.1,27.9]},"properties":{"evid":"esConf","mag":"2.7","depth":"10","fecha":"2026-12-17 15:51:52","loc":"A"}}
+]};
+var tproximos_canarias={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-18.1,27.9]},"properties":{"evid":"esConf","mag":"3.1","depth":"15","fecha":"2026-12-17 15:51:52","loc":"B"}}
+]};
+var tproximos_antartida={"type":"FeatureCollection","features":[]};
+var tmundiales={"type":"FeatureCollection","features":[]};`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(conflictJS))
+		}))
+		defer srv.Close()
+
+		app, out, errOut := newTestApp(t, srv)
+		if code := app.Run(context.Background(), []string{"event", "esConf", "--human"}); code != ExitOK {
+			t.Fatalf("event --human failed: exit=%d stderr=%s", code, errOut.String())
+		}
+		if !strings.Contains(out.String(), "Warning:") || !strings.Contains(out.String(), "conflicting field(s)") {
+			t.Fatalf("expected discrepancy Warning in event --human output, got:\n%s", out.String())
+		}
+	})
+}

@@ -223,6 +223,9 @@ func renderEventDetailHuman(ctx context.Context, w io.Writer, res *sismo.EventDe
 	for _, note := range res.Notes {
 		fmt.Fprintf(&buf, "Note:        %s\n", sanitizeText(note))
 	}
+	for _, warn := range res.Warnings {
+		fmt.Fprintf(&buf, "Warning:     %s\n", sanitizeText(warn))
+	}
 	fmt.Fprintf(&buf, "Source:      %s\n", sanitizeText(res.Source))
 	return writeContext(ctx, w, buf.Bytes())
 }

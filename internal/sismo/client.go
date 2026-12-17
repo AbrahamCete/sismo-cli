@@ -332,9 +332,14 @@ func (c *Client) Recent(ctx context.Context, opts RecentOptions) (*EventListResu
 		return nil, err
 	}
 	queryNow := c.nowFunc().UTC()
-	total, filtered := filterEvents(parsed.events, queryNow, opts.Days, opts.MinMag, opts.Search, opts.Limit)
-	if filtered == nil {
-		filtered = []Event{}
+	filtered := filterEvents(parsed.events, queryNow, opts.Days, opts.MinMag, opts.Search, opts.Limit)
+	warnings := cloneStrings(parsed.warnings)
+	if w := daysCoverageWarning(opts.Dataset, opts.Days); w != "" {
+		warnings = append(warnings, w)
+	}
+	warnings, err = applyMinMagFilterDiagnostics(opts.MinMag, filtered.excludedMissingMagnitude, filtered.inWindowWithMagnitude, "in-window", warnings)
+	if err != nil {
+		return nil, err
 	}
 
 	notes := []string{ViewerCacheNote}
@@ -357,11 +362,11 @@ func (c *Client) Recent(ctx context.Context, opts RecentOptions) (*EventListResu
 		RetrievedAt:   fetchedAt.Format(time.RFC3339),
 		Filters:       applied,
 		TotalDataset:  len(parsed.events),
-		TotalMatching: total,
-		Count:         len(filtered),
-		Events:        filtered,
+		TotalMatching: filtered.totalMatching,
+		Count:         len(filtered.events),
+		Events:        filtered.events,
 		Notes:         notes,
-		Warnings:      cloneStrings(parsed.warnings),
+		Warnings:      warnings,
 		Source:        SourceIGNViewer,
 	}, nil
 }
@@ -385,22 +390,47 @@ func (c *Client) Near(ctx context.Context, opts NearOptions) (*EventListResult, 
 
 	queryNow := c.nowFunc().UTC()
 	matched := make([]Event, 0)
+	inWindowTotal := 0
+	inWindowWithMag := 0
+	inRadiusExcludedMissingMag := 0
+	inRadiusWithMag := 0
 	for _, ev := range parsed.events {
 		if !inRollingDaysWindow(ev.parsedUTC, queryNow, opts.Days) {
 			continue
 		}
-		if opts.MinMag != nil {
-			if ev.Magnitude == nil || *ev.Magnitude < *opts.MinMag {
-				continue
-			}
+		inWindowTotal++
+		if ev.Magnitude != nil {
+			inWindowWithMag++
 		}
 		dist := HaversineKm(opts.Lat, opts.Lon, ev.Latitude, ev.Longitude)
 		if dist > opts.RadiusKm {
 			continue
 		}
+		if opts.MinMag != nil {
+			if ev.Magnitude == nil {
+				inRadiusExcludedMissingMag++
+				continue
+			}
+			inRadiusWithMag++
+			if *ev.Magnitude < *opts.MinMag {
+				continue
+			}
+		}
 		ev.distanceKmRaw = dist
 		ev.hasDistance = true
 		matched = append(matched, ev)
+	}
+
+	warnings := cloneStrings(parsed.warnings)
+	if w := daysCoverageWarning(opts.Dataset, opts.Days); w != "" {
+		warnings = append(warnings, w)
+	}
+	if opts.MinMag != nil && inWindowTotal > 0 && inWindowWithMag == 0 {
+		return nil, &UpstreamError{Message: fmt.Sprintf("cannot apply --min-mag filter: all %d in-window event(s) had missing or unparseable magnitude", inWindowTotal)}
+	}
+	warnings, err = applyMinMagFilterDiagnostics(opts.MinMag, inRadiusExcludedMissingMag, inRadiusWithMag, "in-radius", warnings)
+	if err != nil {
+		return nil, err
 	}
 
 	// M06: Sort and slice top-N using full float64 precision BEFORE rounding for serialization.
@@ -439,7 +469,7 @@ func (c *Client) Near(ctx context.Context, opts NearOptions) (*EventListResult, 
 		Count:         len(matched),
 		Events:        matched,
 		Notes:         notes,
-		Warnings:      cloneStrings(parsed.warnings),
+		Warnings:      warnings,
 		Source:        SourceIGNViewer,
 	}, nil
 }
@@ -455,9 +485,10 @@ func (c *Client) Feed(ctx context.Context, opts FeedOptions) (*EventListResult, 
 		return nil, err
 	}
 	queryNow := c.nowFunc().UTC()
-	total, filtered := filterEvents(parsed.events, queryNow, 0, opts.MinMag, opts.Search, opts.Limit)
-	if filtered == nil {
-		filtered = []Event{}
+	filtered := filterEvents(parsed.events, queryNow, 0, opts.MinMag, opts.Search, opts.Limit)
+	warnings, err := applyMinMagFilterDiagnostics(opts.MinMag, filtered.excludedMissingMagnitude, filtered.inWindowWithMagnitude, "in-window", cloneStrings(parsed.warnings))
+	if err != nil {
+		return nil, err
 	}
 
 	var applied *AppliedFilter
@@ -474,10 +505,10 @@ func (c *Client) Feed(ctx context.Context, opts FeedOptions) (*EventListResult, 
 		RetrievedAt:   fetchedAt.Format(time.RFC3339),
 		Filters:       applied,
 		TotalDataset:  len(parsed.events),
-		TotalMatching: total,
-		Count:         len(filtered),
-		Events:        filtered,
-		Warnings:      cloneStrings(parsed.warnings),
+		TotalMatching: filtered.totalMatching,
+		Count:         len(filtered.events),
+		Events:        filtered.events,
+		Warnings:      warnings,
 		Source:        SourceIGNFeed,
 	}, nil
 }
@@ -566,7 +597,7 @@ func (c *Client) Event(ctx context.Context, evid string) (*EventDetailResult, er
 	}
 
 	if len(matched) > 0 {
-		best := mergeMatchedEvents(matched)
+		best, mergeWarnings := mergeMatchedEventsDetailed(matched)
 		var notes []string
 		if len(failedSources) > 0 {
 			notes = append(notes, fmt.Sprintf("partial_source_lookup: matched event in %s, but source(s) %s could not be read",
@@ -584,6 +615,7 @@ func (c *Client) Event(ctx context.Context, evid string) (*EventDetailResult, er
 			Datasets:    datasets,
 			Event:       best,
 			Notes:       notes,
+			Warnings:    mergeWarnings,
 			Source:      SourceIGNViewer,
 		}, nil
 	}
@@ -628,8 +660,14 @@ func (c *Client) Event(ctx context.Context, evid string) (*EventDetailResult, er
 	return nil, &NotFoundError{Message: fmt.Sprintf("seismic event %q not found in IGN current datasets (spain 30d, canarias 90d, antarctica 1y, world, or 10d feed)", id)}
 }
 
-// mergeMatchedEvents merges correlated fields atomically across datasets (M08).
+// mergeMatchedEvents merges correlated fields atomically across datasets (M08)
+// and records discrepancy notes on differing non-empty fields.
 func mergeMatchedEvents(events []Event) Event {
+	best, _ := mergeMatchedEventsDetailed(events)
+	return best
+}
+
+func mergeMatchedEventsDetailed(events []Event) (Event, []string) {
 	best := events[0]
 	best.QualityNotes = cloneStrings(events[0].QualityNotes)
 	if best.DepthKm != nil {
@@ -645,23 +683,45 @@ func mergeMatchedEvents(events []Event) Event {
 		best.TypePlot = &v
 	}
 
+	discrepancySeen := make(map[string]bool)
+	var discrepancyFields []string
+	recordDiscrepancy := func(field string) {
+		if discrepancySeen[field] {
+			return
+		}
+		discrepancySeen[field] = true
+		discrepancyFields = append(discrepancyFields, field)
+		note := "cross_dataset_discrepancy_" + field
+		if !hasQualityNote(best.QualityNotes, note) {
+			best.QualityNotes = append(best.QualityNotes, note)
+		}
+	}
+
 	for _, ev := range events[1:] {
+		if best.TimeUTC != "" && ev.TimeUTC != "" && best.TimeUTC != ev.TimeUTC {
+			recordDiscrepancy("time_utc")
+		}
+		if best.Latitude != ev.Latitude || best.Longitude != ev.Longitude {
+			recordDiscrepancy("coordinates")
+		}
+
 		// Correlated (Magnitude, MagnitudeType) unit: never attach a magnitude_type to a nil or different magnitude.
 		if best.Magnitude == nil && ev.Magnitude != nil {
 			v := *ev.Magnitude
 			best.Magnitude = &v
 			best.MagnitudeType = ev.MagnitudeType
 			best.QualityNotes = removeQualityNote(best.QualityNotes, "invalid_magnitude_omitted")
-		} else if best.Magnitude != nil && ev.Magnitude != nil && *best.Magnitude == *ev.Magnitude && best.MagnitudeType == "" && ev.MagnitudeType != "" {
-			best.MagnitudeType = ev.MagnitudeType
-		}
-
-		// Correlated (Intensity, IntensityType) unit.
-		if best.Intensity == "" && ev.Intensity != "" {
-			best.Intensity = ev.Intensity
-			best.IntensityType = ev.IntensityType
-		} else if best.Intensity != "" && best.Intensity == ev.Intensity && best.IntensityType == "" && ev.IntensityType != "" {
-			best.IntensityType = ev.IntensityType
+		} else if best.Magnitude != nil && ev.Magnitude != nil {
+			if *best.Magnitude != *ev.Magnitude {
+				recordDiscrepancy("magnitude")
+				if best.MagnitudeType != "" && ev.MagnitudeType != "" && best.MagnitudeType != ev.MagnitudeType {
+					recordDiscrepancy("magnitude_type")
+				}
+			} else if best.MagnitudeType == "" && ev.MagnitudeType != "" {
+				best.MagnitudeType = ev.MagnitudeType
+			} else if best.MagnitudeType != "" && ev.MagnitudeType != "" && best.MagnitudeType != ev.MagnitudeType {
+				recordDiscrepancy("magnitude_type")
+			}
 		}
 
 		// Correlated (DepthKm, invalid_depth_omitted) unit.
@@ -669,25 +729,61 @@ func mergeMatchedEvents(events []Event) Event {
 			v := *ev.DepthKm
 			best.DepthKm = &v
 			best.QualityNotes = removeQualityNote(best.QualityNotes, "invalid_depth_omitted")
+		} else if best.DepthKm != nil && ev.DepthKm != nil && *best.DepthKm != *ev.DepthKm {
+			recordDiscrepancy("depth_km")
+		}
+
+		if best.Location == "" && ev.Location != "" {
+			best.Location = ev.Location
+		} else if best.Location != "" && ev.Location != "" && best.Location != ev.Location {
+			recordDiscrepancy("location")
+		}
+
+		// Correlated (Intensity, IntensityType) unit.
+		if best.Intensity == "" && ev.Intensity != "" {
+			best.Intensity = ev.Intensity
+			best.IntensityType = ev.IntensityType
+		} else if best.Intensity != "" && ev.Intensity != "" {
+			if best.Intensity != ev.Intensity {
+				recordDiscrepancy("intensity")
+				if best.IntensityType != "" && ev.IntensityType != "" && best.IntensityType != ev.IntensityType {
+					recordDiscrepancy("intensity_type")
+				}
+			} else if best.IntensityType == "" && ev.IntensityType != "" {
+				best.IntensityType = ev.IntensityType
+			} else if best.IntensityType != "" && ev.IntensityType != "" && best.IntensityType != ev.IntensityType {
+				recordDiscrepancy("intensity_type")
+			}
+		}
+
+		if best.Zone == "" && ev.Zone != "" {
+			best.Zone = ev.Zone
+		} else if best.Zone != "" && ev.Zone != "" && best.Zone != ev.Zone {
+			recordDiscrepancy("zone")
 		}
 
 		// Correlated (SignalURL, invalid_signal_url_omitted) unit.
 		if best.SignalURL == "" && ev.SignalURL != "" {
 			best.SignalURL = ev.SignalURL
 			best.QualityNotes = removeQualityNote(best.QualityNotes, "invalid_signal_url_omitted")
+		} else if best.SignalURL != "" && ev.SignalURL != "" && best.SignalURL != ev.SignalURL {
+			recordDiscrepancy("signal_url")
 		}
 
 		// Correlated (DetailURL, invalid_detail_url_omitted) unit.
 		if best.DetailURL == "" && ev.DetailURL != "" {
 			best.DetailURL = ev.DetailURL
 			best.QualityNotes = removeQualityNote(best.QualityNotes, "invalid_detail_url_omitted")
-		}
-
-		if best.Zone == "" && ev.Zone != "" {
-			best.Zone = ev.Zone
+		} else if best.DetailURL != "" && ev.DetailURL != "" && best.DetailURL != ev.DetailURL {
+			recordDiscrepancy("detail_url")
 		}
 	}
-	return best
+
+	var warnings []string
+	if len(discrepancyFields) > 0 {
+		warnings = append(warnings, fmt.Sprintf("merged event across %d datasets with conflicting field(s): %s (kept first dataset's values)", len(events), strings.Join(discrepancyFields, ", ")))
+	}
+	return best, warnings
 }
 
 func removeQualityNote(notes []string, target string) []string {

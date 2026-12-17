@@ -110,6 +110,7 @@ type EventDetailResult struct {
 	Datasets    []string `json:"datasets"`
 	Event       Event    `json:"event"`
 	Notes       []string `json:"notes,omitempty"`
+	Warnings    []string `json:"warnings,omitempty"`
 	Source      string   `json:"source"`
 }
 

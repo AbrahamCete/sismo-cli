@@ -907,8 +907,16 @@ var tmundiales={"type":"FeatureCollection","features":[]};`
 		if merged.MagnitudeType != "" {
 			t.Fatalf("M08 regression: paired mbLg from mag=3 onto mag=1")
 		}
-		if merged.SignalURL != "http://www.ign.es/wave" || len(merged.QualityNotes) != 0 {
-			t.Fatalf("M08 regression: signal_url or quality_notes not reconciled: %+v", merged)
+		if merged.SignalURL != "http://www.ign.es/wave" {
+			t.Fatalf("M08 regression: signal_url not adopted: %+v", merged)
+		}
+		for _, note := range merged.QualityNotes {
+			if note == "invalid_signal_url_omitted" {
+				t.Fatalf("M08 regression: stale invalid_signal_url_omitted note not removed: %+v", merged.QualityNotes)
+			}
+		}
+		if !containsString(merged.QualityNotes, "cross_dataset_discrepancy_magnitude") {
+			t.Fatalf("expected magnitude discrepancy note in quality_notes, got %+v", merged.QualityNotes)
 		}
 	})
 
@@ -1010,6 +1018,465 @@ var tmundiales={"type":"FeatureCollection","features":[
 		}
 		if got := normalizeRetryAfterHeader("45"); got != "45" {
 			t.Fatalf("L09 stripped valid Retry-After: %q", got)
+		}
+	})
+}
+
+func containsString(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func containsSubstring(slice []string, sub string) bool {
+	for _, s := range slice {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestMinMagMissingMagnitudeBehavior(t *testing.T) {
+	now := time.Date(2026, 12, 17, 17, 0, 0, 0, time.UTC)
+
+	t.Run("recent warns when some in-window events have missing magnitude", func(t *testing.T) {
+		js := `var tproximos={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.5,37.1]},"properties":{"evid":"esValid","mag":"3.2","fecha":"2026-12-17 15:00:00","loc":"GRANADA"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.6,37.2]},"properties":{"evid":"esMissingMag","mag":null,"fecha":"2026-12-17 14:00:00","loc":"JAEN"}}
+]};
+var tproximos_canarias={"type":"FeatureCollection","features":[]};
+var tproximos_antartida={"type":"FeatureCollection","features":[]};
+var tmundiales={"type":"FeatureCollection","features":[]};`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(js))
+		}))
+		defer srv.Close()
+
+		minMag := 2.5
+		c := NewClient(WithBaseURL(srv.URL), WithNowFunc(func() time.Time { return now }), WithRetryDelay(0))
+		res, err := c.Recent(context.Background(), RecentOptions{Dataset: DatasetSpain, MinMag: &minMag, Limit: 10})
+		if err != nil {
+			t.Fatalf("Recent failed: %v", err)
+		}
+		if res.Count != 1 || res.Events[0].EventID != "esValid" {
+			t.Fatalf("expected only esValid, got %+v", res.Events)
+		}
+		if !containsSubstring(res.Warnings, "excluded 1 event(s) with missing or unparseable magnitude while applying --min-mag") {
+			t.Fatalf("expected missing-magnitude exclusion warning, got %+v", res.Warnings)
+		}
+	})
+
+	t.Run("recent returns UpstreamError when all in-window events have missing magnitude", func(t *testing.T) {
+		js := `var tproximos={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.5,37.1]},"properties":{"evid":"esNoMag1","mag":null,"fecha":"2026-12-17 15:00:00","loc":"GRANADA"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.6,37.2]},"properties":{"evid":"esNoMag2","mag":"bad","fecha":"2026-12-17 14:00:00","loc":"JAEN"}}
+]};
+var tproximos_canarias={"type":"FeatureCollection","features":[]};
+var tproximos_antartida={"type":"FeatureCollection","features":[]};
+var tmundiales={"type":"FeatureCollection","features":[]};`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(js))
+		}))
+		defer srv.Close()
+
+		minMag := 2.0
+		c := NewClient(WithBaseURL(srv.URL), WithNowFunc(func() time.Time { return now }), WithRetryDelay(0))
+		_, err := c.Recent(context.Background(), RecentOptions{Dataset: DatasetSpain, MinMag: &minMag, Limit: 10})
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) {
+			t.Fatalf("expected UpstreamError when all in-window events lack magnitude, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("recent with empty time window and min-mag returns count 0 without error", func(t *testing.T) {
+		js := `var tproximos={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.5,37.1]},"properties":{"evid":"esOld","mag":null,"fecha":"2026-11-01 15:00:00","loc":"OLD"}}
+]};
+var tproximos_canarias={"type":"FeatureCollection","features":[]};
+var tproximos_antartida={"type":"FeatureCollection","features":[]};
+var tmundiales={"type":"FeatureCollection","features":[]};`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(js))
+		}))
+		defer srv.Close()
+
+		minMag := 2.0
+		c := NewClient(WithBaseURL(srv.URL), WithNowFunc(func() time.Time { return now }), WithRetryDelay(0))
+		res, err := c.Recent(context.Background(), RecentOptions{Dataset: DatasetSpain, Days: 5, MinMag: &minMag, Limit: 10})
+		if err != nil {
+			t.Fatalf("expected no error for empty time window, got %v", err)
+		}
+		if res.Count != 0 || len(res.Warnings) != 0 {
+			t.Fatalf("expected count 0 and no warnings, got count=%d warnings=%+v", res.Count, res.Warnings)
+		}
+	})
+
+	t.Run("near warns on partial missing magnitude and errors on all missing magnitude", func(t *testing.T) {
+		partialJS := `var tproximos={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.55,37.13]},"properties":{"evid":"esNearValid","mag":"3.1","fecha":"2026-12-17 15:00:00","loc":"GRANADA"}},
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.56,37.14]},"properties":{"evid":"esNearNil","mag":null,"fecha":"2026-12-17 14:00:00","loc":"GRANADA 2"}}
+]};
+var tproximos_canarias={"type":"FeatureCollection","features":[]};
+var tproximos_antartida={"type":"FeatureCollection","features":[]};
+var tmundiales={"type":"FeatureCollection","features":[]};`
+		srvPartial := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(partialJS))
+		}))
+		defer srvPartial.Close()
+
+		minMag := 2.0
+		cPartial := NewClient(WithBaseURL(srvPartial.URL), WithNowFunc(func() time.Time { return now }), WithRetryDelay(0))
+		res, err := cPartial.Near(context.Background(), NearOptions{Lat: 37.1773, Lon: -3.5986, RadiusKm: 50, MinMag: &minMag, Limit: 10})
+		if err != nil {
+			t.Fatalf("Near partial failed: %v", err)
+		}
+		if res.Count != 1 || res.Events[0].EventID != "esNearValid" {
+			t.Fatalf("expected esNearValid, got %+v", res.Events)
+		}
+		if !containsSubstring(res.Warnings, "excluded 1 event(s) with missing or unparseable magnitude while applying --min-mag") {
+			t.Fatalf("expected missing-magnitude warning in Near, got %+v", res.Warnings)
+		}
+
+		allNilJS := `var tproximos={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-3.55,37.13]},"properties":{"evid":"esNearNil1","mag":null,"fecha":"2026-12-17 15:00:00","loc":"GRANADA"}}
+]};
+var tproximos_canarias={"type":"FeatureCollection","features":[]};
+var tproximos_antartida={"type":"FeatureCollection","features":[]};
+var tmundiales={"type":"FeatureCollection","features":[]};`
+		srvAllNil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(allNilJS))
+		}))
+		defer srvAllNil.Close()
+
+		cAllNil := NewClient(WithBaseURL(srvAllNil.URL), WithNowFunc(func() time.Time { return now }), WithRetryDelay(0))
+		_, err = cAllNil.Near(context.Background(), NearOptions{Lat: 37.1773, Lon: -3.5986, RadiusKm: 50, MinMag: &minMag, Limit: 10})
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) {
+			t.Fatalf("expected UpstreamError for Near when all events lack magnitude, got %T: %v", err, err)
+		}
+	})
+}
+
+func TestParseRSSDescriptionVariantsAndFailures(t *testing.T) {
+	t.Run("handles IGN wording variants cleanly", func(t *testing.T) {
+		xmlBody := `<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#" version="2.0">
+  <channel>
+    <title>GeoRSS Sismología IGN</title>
+    <item>
+      <title>-Info.terremoto: 17/12/2026 13:47:20</title>
+      <link>http://www.ign.es/detail?evid=esVar1</link>
+      <description>Se ha producido un terremoto de Magnitud 3,6 en GOLFO DE CÁDIZ en la fecha 17/12/2026 13:47:20 en la siguiente localización: 36.6,-7.3</description>
+      <geo:lat>36.6</geo:lat>
+      <geo:long>-7.3</geo:long>
+    </item>
+    <item>
+      <title>-Info.terremoto: 17/12/2026 12:10:00</title>
+      <link>http://www.ign.es/detail?evid=esVar2</link>
+      <description>Se ha producido un terremoto de magnitud mbLg 3.6 en SW CABO DE SAN VICENTE en la fecha 17/12/2026 12:10:00 en la siguiente localización: 36.9,-10.6</description>
+      <geo:lat>36.9</geo:lat>
+      <geo:long>-10.6</geo:long>
+    </item>
+    <item>
+      <title>-Info.terremoto: 17/12/2026 11:05:00</title>
+      <link>http://www.ign.es/detail?evid=esVar3</link>
+      <description>Se ha producido un terremoto de MAGNITUD Mw 4,1 en LORCA.MU en la fecha 17/12/2026 11:05:00 en la siguiente localización: 37.6,-1.7</description>
+      <geo:lat>37.6</geo:lat>
+      <geo:long>-1.7</geo:long>
+    </item>
+  </channel>
+</rss>`
+		evs, warns, err := ParseGeoRSS([]byte(xmlBody))
+		if err != nil {
+			t.Fatalf("ParseGeoRSS failed: %v", err)
+		}
+		if len(warns) != 0 {
+			t.Fatalf("expected no warnings for valid variants, got %+v", warns)
+		}
+		if len(evs) != 3 {
+			t.Fatalf("expected 3 events, got %d", len(evs))
+		}
+		if evs[0].Magnitude == nil || *evs[0].Magnitude != 3.6 || evs[0].Location != "GOLFO DE CÁDIZ" {
+			t.Fatalf("variant 1 mismatch: %+v", evs[0])
+		}
+		if evs[1].Magnitude == nil || *evs[1].Magnitude != 3.6 || evs[1].MagnitudeType != "mbLg" || evs[1].Location != "SW CABO DE SAN VICENTE" {
+			t.Fatalf("variant 2 mismatch: %+v", evs[1])
+		}
+		if evs[2].Magnitude == nil || *evs[2].Magnitude != 4.1 || evs[2].MagnitudeType != "Mw" || evs[2].Location != "LORCA.MU" {
+			t.Fatalf("variant 3 mismatch: %+v", evs[2])
+		}
+	})
+
+	t.Run("partial unexpected description emits result warning that survives filtering", func(t *testing.T) {
+		xmlBody := `<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#" version="2.0">
+  <channel>
+    <title>GeoRSS Sismología IGN</title>
+    <item>
+      <title>-Info.terremoto: 17/12/2026 13:47:20</title>
+      <link>http://www.ign.es/detail?evid=esGoodFeed</link>
+      <description>Se ha producido un terremoto de magnitud 3.2 en GOLFO DE CÁDIZ en la fecha 17/12/2026 13:47:20 en la siguiente localización: 36.6,-7.3</description>
+      <geo:lat>36.6</geo:lat>
+      <geo:long>-7.3</geo:long>
+    </item>
+    <item>
+      <title>-Info.terremoto: 17/12/2026 12:10:00</title>
+      <link>http://www.ign.es/detail?evid=esUnparsedFeed</link>
+      <description>Earthquake event M3.9 near Alboran Sea</description>
+      <geo:lat>36.1</geo:lat>
+      <geo:long>-3.5</geo:long>
+    </item>
+    <item>
+      <title>-Info.terremoto: 17/12/2026 11:00:00</title>
+      <link>http://www.ign.es/detail?evid=esMissingLocFeed</link>
+      <description>Se ha producido un terremoto de magnitud 2.9 en la fecha 17/12/2026 11:00:00 en la siguiente localización: 36.5,-4.0</description>
+      <geo:lat>36.5</geo:lat>
+      <geo:long>-4.0</geo:long>
+    </item>
+  </channel>
+</rss>`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(xmlBody))
+		}))
+		defer srv.Close()
+
+		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		minMag := 3.0
+		res, err := c.Feed(context.Background(), FeedOptions{MinMag: &minMag, Limit: 10})
+		if err != nil {
+			t.Fatalf("Feed failed: %v", err)
+		}
+		if res.Count != 1 || res.Events[0].EventID != "esGoodFeed" {
+			t.Fatalf("expected only esGoodFeed after min-mag=3.0, got %+v", res.Events)
+		}
+		if !containsSubstring(res.Warnings, "unexpected <description> format") {
+			t.Fatalf("expected unexpected description warning to survive filtering, got %+v", res.Warnings)
+		}
+		if !containsSubstring(res.Warnings, "excluded 1 event(s) with missing or unparseable magnitude while applying --min-mag") {
+			t.Fatalf("expected missing-magnitude exclusion warning, got %+v", res.Warnings)
+		}
+
+		// Also verify unfiltered item quality_notes and empty location on esMissingLocFeed
+		allRes, err := c.Feed(context.Background(), FeedOptions{Limit: 10})
+		if err != nil {
+			t.Fatalf("unfiltered Feed failed: %v", err)
+		}
+		for _, ev := range allRes.Events {
+			if ev.EventID == "esUnparsedFeed" {
+				if !containsString(ev.QualityNotes, "unexpected_rss_description_format") {
+					t.Fatalf("expected unexpected_rss_description_format note on esUnparsedFeed, got %+v", ev.QualityNotes)
+				}
+			}
+			if ev.EventID == "esMissingLocFeed" {
+				if ev.Location != "" {
+					t.Fatalf("expected empty location (not date text) on esMissingLocFeed, got %q", ev.Location)
+				}
+				if !containsString(ev.QualityNotes, "unexpected_rss_description_format") {
+					t.Fatalf("expected unexpected_rss_description_format note on esMissingLocFeed, got %+v", ev.QualityNotes)
+				}
+			}
+		}
+	})
+
+	t.Run("all items failing description parsing returns UpstreamError", func(t *testing.T) {
+		xmlBody := `<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#" version="2.0">
+  <channel>
+    <title>GeoRSS Sismología IGN</title>
+    <item>
+      <title>-Info.terremoto: 17/12/2026 13:47:20</title>
+      <link>http://www.ign.es/detail?evid=esChanged1</link>
+      <description>New upstream template without expected keywords (3.5)</description>
+      <geo:lat>36.6</geo:lat>
+      <geo:long>-7.3</geo:long>
+    </item>
+    <item>
+      <title>-Info.terremoto: 17/12/2026 12:10:00</title>
+      <link>http://www.ign.es/detail?evid=esChanged2</link>
+      <description>Another unrecognized description</description>
+      <geo:lat>36.9</geo:lat>
+      <geo:long>-10.6</geo:long>
+    </item>
+  </channel>
+</rss>`
+		_, _, err := ParseGeoRSS([]byte(xmlBody))
+		var upErr *UpstreamError
+		if !errors.As(err, &upErr) {
+			t.Fatalf("expected UpstreamError when zero RSS items have parseable magnitude, got %T: %v", err, err)
+		}
+	})
+
+	t.Run("parseRSSDescription edge cases table", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			desc           string
+			wantMag        *float64
+			wantMagType    string
+			wantMagInvalid bool
+			wantLoc        string
+			wantUnexpected bool
+		}{
+			{
+				name:           "colon after magnitud and decimal comma",
+				desc:           "Terremoto de Magnitud: 3,4 en ALBORÁN en la fecha 17/12/2026 12:00:00",
+				wantMag:        floatPtr(3.4),
+				wantLoc:        "ALBORÁN",
+				wantUnexpected: false,
+			},
+			{
+				name:           "mag type after magnitude value",
+				desc:           "Se ha producido un terremoto de magnitud 3.6 mbLg en GOLFO DE CÁDIZ en la fecha 17/12/2026 12:00:00",
+				wantMag:        floatPtr(3.6),
+				wantMagType:    "mbLg",
+				wantLoc:        "GOLFO DE CÁDIZ",
+				wantUnexpected: false,
+			},
+			{
+				name:           "out of bounds magnitude with valid mag type",
+				desc:           "Se ha producido un terremoto de magnitud mbLg 99.9 en GRANADA en la fecha 17/12/2026 12:00:00",
+				wantMagInvalid: true,
+				wantLoc:        "GRANADA",
+				wantUnexpected: true,
+			},
+			{
+				name:           "non-word-boundary inmagnitud ignored",
+				desc:           "Evento sin palabras clave inmagnitud 3.5 en GRANADA",
+				wantUnexpected: true,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				mag, magType, magInvalid, loc, unexpected := parseRSSDescription(tt.desc)
+				if !floatPtrEqual(mag, tt.wantMag) || magType != tt.wantMagType || magInvalid != tt.wantMagInvalid || loc != tt.wantLoc || unexpected != tt.wantUnexpected {
+					t.Fatalf("parseRSSDescription(%q) = (%v, %q, %v, %q, %v), want (%v, %q, %v, %q, %v)",
+						tt.desc, mag, magType, magInvalid, loc, unexpected,
+						tt.wantMag, tt.wantMagType, tt.wantMagInvalid, tt.wantLoc, tt.wantUnexpected)
+				}
+			})
+		}
+	})
+}
+
+func floatPtr(v float64) *float64 { return &v }
+
+func TestDaysExceedingDatasetCoverageWarning(t *testing.T) {
+	srv := newFixtureServer(t)
+	defer srv.Close()
+	now := time.Date(2026, 12, 17, 17, 0, 0, 0, time.UTC)
+	c := NewClient(WithBaseURL(srv.URL), WithNowFunc(func() time.Time { return now }), WithRetryDelay(0))
+
+	tests := []struct {
+		name     string
+		dataset  string
+		days     int
+		wantWarn string
+	}{
+		{name: "spain within 30d has no warning", dataset: DatasetSpain, days: 30},
+		{name: "spain exceeding 30d warns", dataset: DatasetSpain, days: 365, wantWarn: "~30 days"},
+		{name: "canarias within 90d has no warning", dataset: DatasetCanarias, days: 90},
+		{name: "canarias exceeding 90d warns", dataset: DatasetCanarias, days: 120, wantWarn: "~90 days"},
+		{name: "antarctica within 365d has no warning", dataset: DatasetAntarctica, days: 365},
+		{name: "antarctica exceeding 365d warns", dataset: DatasetAntarctica, days: 400, wantWarn: "~365 days"},
+		{name: "world has no fixed rolling window warning", dataset: DatasetWorld, days: 500},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := c.Recent(context.Background(), RecentOptions{Dataset: tt.dataset, Days: tt.days, Limit: 10})
+			if err != nil {
+				t.Fatalf("Recent failed: %v", err)
+			}
+			if tt.wantWarn == "" {
+				if containsSubstring(res.Warnings, "exceeds the upstream") {
+					t.Fatalf("unexpected coverage warning: %+v", res.Warnings)
+				}
+				return
+			}
+			if !containsSubstring(res.Warnings, tt.wantWarn) {
+				t.Fatalf("expected coverage warning containing %q, got %+v", tt.wantWarn, res.Warnings)
+			}
+		})
+	}
+
+	t.Run("near exceeding spain 30d warns", func(t *testing.T) {
+		res, err := c.Near(context.Background(), NearOptions{Lat: 37.1773, Lon: -3.5986, RadiusKm: 50, Dataset: DatasetSpain, Days: 60, Limit: 10})
+		if err != nil {
+			t.Fatalf("Near failed: %v", err)
+		}
+		if !containsSubstring(res.Warnings, "~30 days") {
+			t.Fatalf("expected coverage warning in Near, got %+v", res.Warnings)
+		}
+	})
+
+	t.Run("feed rolling coverage warning helper", func(t *testing.T) {
+		if w := daysCoverageWarning(DatasetFeed, 10); w != "" {
+			t.Fatalf("expected no warning for feed days=10, got %q", w)
+		}
+		if w := daysCoverageWarning(DatasetFeed, 15); !strings.Contains(w, "~10 days") {
+			t.Fatalf("expected ~10 days warning for feed days=15, got %q", w)
+		}
+	})
+}
+
+func TestMergeMatchedEventsDiscrepancies(t *testing.T) {
+	t.Run("records discrepancy notes and warnings when datasets disagree on non-empty fields", func(t *testing.T) {
+		js := `var tproximos={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-18.1000, 27.9184]},"properties":{"evid":"esConflict","typeplot":1,"mag":"2.7","magtype":"mbLg","intensidad":" III ","depth":"10","fecha":"2026-12-17 15:51:52","fechalocal":"2026-12-17 15:51:52","loc":"NW FRONTERA.IHI","tipoint":"3"}}
+]};
+var tproximos_canarias={"type":"FeatureCollection","features":[
+{"type":"Feature","geometry":{"type":"Point","coordinates":[-18.1500, 27.9500]},"properties":{"evid":"esConflict","typeplot":1,"mag":"2.9","magtype":"Mw","intensidad":" IV ","depth":14,"fecha":"2026-12-17 15:51:52","fechalocal":"2026-12-17 15:51:52","loc":"W FRONTERA.IHI","tipoint":"4","onda":"http://www.ign.es/wave"}}
+]};
+var tproximos_antartida={"type":"FeatureCollection","features":[]};
+var tmundiales={"type":"FeatureCollection","features":[]};`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(js))
+		}))
+		defer srv.Close()
+
+		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		detail, err := c.Event(context.Background(), "esConflict")
+		if err != nil {
+			t.Fatalf("Event failed: %v", err)
+		}
+		// Keeps first dataset's values and still adopts missing SignalURL.
+		if detail.Event.Magnitude == nil || *detail.Event.Magnitude != 2.7 || detail.Event.SignalURL != "http://www.ign.es/wave" {
+			t.Fatalf("unexpected merged event values: %+v", detail.Event)
+		}
+		for _, wantNote := range []string{
+			"cross_dataset_discrepancy_coordinates",
+			"cross_dataset_discrepancy_magnitude",
+			"cross_dataset_discrepancy_magnitude_type",
+			"cross_dataset_discrepancy_depth_km",
+			"cross_dataset_discrepancy_location",
+			"cross_dataset_discrepancy_intensity",
+			"cross_dataset_discrepancy_intensity_type",
+		} {
+			if !containsString(detail.Event.QualityNotes, wantNote) {
+				t.Fatalf("missing quality note %q in %+v", wantNote, detail.Event.QualityNotes)
+			}
+		}
+		if len(detail.Warnings) == 0 || !containsSubstring(detail.Warnings, "conflicting field(s)") {
+			t.Fatalf("expected discrepancy warning on EventDetailResult, got %+v", detail.Warnings)
+		}
+	})
+
+	t.Run("identical overlapping fields produce no discrepancy notes or warnings", func(t *testing.T) {
+		srv := newFixtureServer(t)
+		defer srv.Close()
+		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		detail, err := c.Event(context.Background(), "es2026yqvbf")
+		if err != nil {
+			t.Fatalf("Event failed: %v", err)
+		}
+		if len(detail.Event.QualityNotes) != 0 {
+			t.Fatalf("expected no quality notes for matching merge, got %+v", detail.Event.QualityNotes)
+		}
+		if len(detail.Warnings) != 0 {
+			t.Fatalf("expected no warnings for matching merge, got %+v", detail.Warnings)
 		}
 	})
 }
